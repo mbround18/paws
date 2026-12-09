@@ -1,4 +1,4 @@
-.PHONY: ci ci-e2e ci-all build release fixtures clean complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
+.PHONY: ci ci-e2e ci-all hooks build release fixtures clean complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
 
 PARALLEL ?= 4
 
@@ -35,6 +35,13 @@ ci-e2e:
 	./scripts/ci-e2e.sh all
 
 ci-all: ci ci-e2e
+
+# Installs .githooks/pre-push into this checkout's .git/hooks, so every push
+# runs `make ci` (and `make ci-e2e` when Docker and dagger are available).
+# Copies the file rather than setting core.hooksPath; re-run after it changes.
+hooks:
+	install -m 0755 .githooks/pre-push "$$(git rev-parse --git-path hooks)/pre-push"
+	@echo "installed pre-push hook (PAWS_PREPUSH_E2E=0 skips the dagger legs)"
 
 
 release:
