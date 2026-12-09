@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 #
 # Builder for `paws helm` (lint/package Helm charts). No maintained
 # "official" Helm runtime image exists to just pull (unlike `rust:1-bookworm`
@@ -10,7 +10,7 @@
 # resolves to on a given day. Built through Dagger, not `docker build`
 # directly — see builders/README.md.
 
-FROM alpine:3.20
+FROM alpine:3.25
 
 ARG HELM_VERSION=v3.16.4
 
