@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Runs the CI gate before a push leaves this machine: `make ci` always, then
+# `make ci-e2e` when Docker and the dagger CLI are available. Install with
+# `make hooks`. Set PAWS_PREPUSH_E2E=0 to skip the dagger legs (about 3 min)
+# for a quick push; CI still runs them.
+set -euo pipefail
+
+# Nothing to check when every ref pushed is a deletion.
+only_deletes=1
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+    [[ "$local_sha" =~ ^0+$ ]] || only_deletes=0
+done
+[[ $only_deletes -eq 1 ]] && exit 0
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "pre-push: note: uncommitted changes are in the tree being checked, not in the push" >&2
+fi
+
+echo "pre-push: make ci" >&2
+make ci
+
+if [[ "${PAWS_PREPUSH_E2E:-1}" == 0 ]]; then
+    echo "pre-push: skipping ci-e2e (PAWS_PREPUSH_E2E=0); CI will run it" >&2
+elif ! command -v dagger >/dev/null || ! docker info >/dev/null 2>&1; then
+    echo "pre-push: skipping ci-e2e (needs Docker running and the dagger CLI); CI will run it" >&2
+else
+    echo "pre-push: make ci-e2e" >&2
+    make ci-e2e
+fi

@@ -222,55 +222,22 @@ jobs:
       - name: Install dagger CLI
         run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
 
+      # Each leg lives in scripts/ci-e2e.sh so `make ci-e2e` runs exactly
+      # these locally; the per-leg steps keep the names in the checks UI.
       - name: paws ci --toolchain rust (examples/rust-fixture)
-        working-directory: examples/rust-fixture
-        run: ../../target/debug/paws ci --toolchain rust
+        run: scripts/ci-e2e.sh rust
 
       - name: paws ci --toolchain node (examples/node-fixture)
-        working-directory: examples/node-fixture
-        run: ../../target/debug/paws ci --toolchain node
+        run: scripts/ci-e2e.sh node
 
       - name: paws ci --toolchain python (examples/python-fixture)
-        working-directory: examples/python-fixture
-        run: ../../target/debug/paws ci --toolchain python
+        run: scripts/ci-e2e.sh python
 
-      # A project with no pytest and no tests must build and skip the test
-      # step, not fail on a tool it never asked for. Asserting the message
-      # (not just the exit code) keeps a silently-skipped real test suite
-      # from passing this leg too.
       - name: paws ci --toolchain python, no tests (examples/python-no-tests-fixture)
-        working-directory: examples/python-no-tests-fixture
-        run: |
-          set -euo pipefail
-          output="$(../../target/debug/paws ci --toolchain python)"
-          echo "$output"
-          grep -q "no tests to run" <<<"$output"
+        run: scripts/ci-e2e.sh python-no-tests
 
-      # specs/004-rust-coverage/quickstart.md §4: proves cargo llvm-cov
-      # measures a real gap (examples/rust-coverage-fixture has one
-      # deliberately untested branch), not just running and reporting a
-      # fixed number. Asserts the TOTAL line's region-coverage percentage
-      # is genuinely between 0% and 100%.
       - name: paws ci --toolchain rust --coverage (examples/rust-coverage-fixture)
-        working-directory: examples/rust-coverage-fixture
-        run: |
-          set -euo pipefail
-          output="$(../../target/debug/paws ci --toolchain rust --coverage)"
-          echo "$output"
-          total_line="$(echo "$output" | grep -E '^TOTAL' | head -1)"
-          if [ -z "$total_line" ]; then
-            echo "::error::no TOTAL line in cargo llvm-cov output"
-            exit 1
-          fi
-          # Columns: Filename Regions "Missed Regions" Cover Functions ...
-          # — "Missed Regions" is two whitespace-separated tokens, so the
-          # region Cover% is field 4, not field 3.
-          cover_pct="$(echo "$total_line" | awk '{print $4}' | tr -d '%')"
-          echo "region coverage: ${cover_pct}%"
-          awk -v pct="$cover_pct" 'BEGIN { exit !(pct > 0 && pct < 100) }' || {
-            echo "::error::expected coverage strictly between 0% and 100%, got ${cover_pct}%"
-            exit 1
-          }
+        run: scripts/ci-e2e.sh coverage
 
   # The same FR-008 "exercised end-to-end against a real fixture, not just
   # unit-tested" rule as `ci-e2e` above, for the JVM/Ruby/PHP/.NET/Elixir
