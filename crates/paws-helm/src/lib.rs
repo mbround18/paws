@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde_saphyr as serde_yaml;
 
 /// The Helm builder Dockerfile, embedded at compile time from
 /// `builders/helm/Dockerfile` — same reason as `paws-tauri`/`paws-flatpak`:

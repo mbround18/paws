@@ -70,8 +70,7 @@ async fn calling_actions_returns_paws_up_metadata() {
         .content
         .first()
         .and_then(|c| c.as_text())
-        .map(|t| t.text.as_str())
-        .unwrap_or_default();
+        .map_or_default(|t| t.text.as_str());
     assert!(text.contains("\"paws-up\""), "expected paws-up in: {text}");
     assert!(
         text.contains("\"version\""),

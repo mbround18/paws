@@ -1262,9 +1262,7 @@ async fn run_docker_pipeline(
     let image = unit.image.clone();
     let target = unit.target.clone();
     let version = version.unwrap_or_else(|| {
-        std::env::var("GITHUB_SHA")
-            .map(|sha| sha.chars().take(7).collect())
-            .unwrap_or_default()
+        std::env::var("GITHUB_SHA").map_or_default(|sha| sha.chars().take(7).collect())
     });
     let git_ref = std::env::var("GITHUB_REF").unwrap_or_default();
     let event_name = std::env::var("GITHUB_EVENT_NAME").unwrap_or_default();
@@ -2750,7 +2748,7 @@ fn render_command(cmd: &clap::Command, prefix: &str, out: &mut String) {
     if !flags.is_empty() {
         for flag in flags {
             let long = flag.get_long().unwrap_or_default();
-            let help = flag.get_help().map(ToString::to_string).unwrap_or_default();
+            let help = flag.get_help().map_or_default(ToString::to_string);
             let default = flag
                 .get_default_values()
                 .first()
@@ -2782,10 +2780,7 @@ pub fn render_llms_txt() -> String {
     let mut out = String::new();
 
     out.push_str("# paws\n\n");
-    let about = root
-        .get_about()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    let about = root.get_about().map_or_default(ToString::to_string);
     if !about.is_empty() {
         let _ = write!(out, "> {about}\n\n");
     }
@@ -2867,8 +2862,7 @@ pub fn render_llms_txt() -> String {
                     let default = input
                         .default
                         .as_ref()
-                        .map(|d| format!(", default: `{d}`"))
-                        .unwrap_or_default();
+                        .map_or_default(|d| format!(", default: `{d}`"));
                     let _ = writeln!(
                         out,
                         "- `{}` ({requiredness}{default}) — {}",

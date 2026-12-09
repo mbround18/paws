@@ -121,7 +121,8 @@ pub fn target_config(triple: &str) -> Option<TargetConfig> {
 /// see that crate's `TAURI_LINUX_DOCKERFILE` for why embedding beats a
 /// repo-relative path: `paws release` runs from inside whatever repo it's
 /// releasing, not from inside `paws`'s own source tree.
-pub const GENERIC_LINUX_GNU_DOCKERFILE: &str = include_str!("../../../builders/linux-gnu/Dockerfile");
+pub const GENERIC_LINUX_GNU_DOCKERFILE: &str =
+    include_str!("../../../builders/linux-gnu/Dockerfile");
 
 /// Targets [`build_binary_local`] can build, i.e. ones the embedded
 /// [`GENERIC_LINUX_GNU_DOCKERFILE`] actually has a toolchain for. Deliberately
@@ -417,16 +418,11 @@ pub async fn package_zip(working_dir: &Path, archive_path: &Path, files: &[Strin
 /// without standing up a fixture server.
 fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
     body.as_array()
-        .map(|releases| {
-            releases
-                .iter()
-                .filter(|release| {
-                    release.get("tag_name").and_then(serde_json::Value::as_str) == Some(tag)
-                })
-                .filter_map(|release| release.get("id").and_then(serde_json::Value::as_u64))
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|release| release.get("tag_name").and_then(serde_json::Value::as_str) == Some(tag))
+        .filter_map(|release| release.get("id").and_then(serde_json::Value::as_u64))
+        .collect()
 }
 
 /// Whether a `POST /releases`' `422 Unprocessable Entity` body is GitHub's
