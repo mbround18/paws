@@ -212,6 +212,11 @@ pub async fn install_rust() -> Result<()> {
 /// (ported intent of `setupNode`: ensure pnpm is present and activated, not
 /// reinstall Node itself — see this crate's module doc on scope).
 pub async fn install_node() -> Result<()> {
+    // A pnpm already on PATH (say, installed globally with npm) is what this
+    // step ensures; installing corepack over it fails with EEXIST on its shim.
+    if run_command("pnpm", &["--version"]).await.is_ok() {
+        return Ok(());
+    }
     // Node 25+ no longer bundles corepack; install it from npm when missing.
     if run_command("corepack", &["--version"]).await.is_err() {
         run_command("npm", &["install", "--global", "corepack@latest"]).await?;
