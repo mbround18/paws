@@ -128,8 +128,7 @@ pub fn default_owners(rules: &[Rule]) -> Vec<String> {
         .iter()
         .rev()
         .find(|rule| matches!(rule.pattern.as_str(), "*" | "**" | "/*" | "/**"))
-        .map(|rule| rule.owners.clone())
-        .unwrap_or_default()
+        .map_or_default(|rule| rule.owners.clone())
 }
 
 fn push_unique(into: &mut Vec<String>, items: &[String]) {
@@ -342,7 +341,7 @@ impl GitHubAssignClient {
                 &format!("listing the files of #{number}"),
             )
             .await?;
-            let files = body.as_array().map(Vec::as_slice).unwrap_or_default();
+            let files = body.as_array().map_or_default(Vec::as_slice);
             for file in files {
                 for key in ["filename", "previous_filename"] {
                     if let Some(path) = file.get(key).and_then(serde_json::Value::as_str) {
@@ -389,8 +388,7 @@ fn issue_from_response(number: u64, body: &serde_json::Value) -> Issue {
         assignees: body
             .get("assignees")
             .and_then(serde_json::Value::as_array)
-            .map(|assignees| assignees.iter().filter_map(login).collect())
-            .unwrap_or_default(),
+            .map_or_default(|assignees| assignees.iter().filter_map(login).collect()),
     }
 }
 

@@ -855,7 +855,7 @@ pub fn render_audit_intelligence_section(summary: &AuditSummary) -> String {
         lines.push("- (none)".to_string());
     } else {
         for (index, finding) in summary.top_findings.iter().enumerate() {
-            let line = finding.line.map(|l| format!(":{l}")).unwrap_or_default();
+            let line = finding.line.map_or_default(|l| format!(":{l}"));
             lines.push(format!(
                 "{}. **{:?}** `{}` · `{}` · `{}{}` — {}",
                 index + 1,

@@ -264,14 +264,11 @@ pub async fn fetch_pr_labels_for_commit(
         .first()
         .and_then(|pr| pr.get("labels"))
         .and_then(|labels| labels.as_array())
-        .map(|labels| {
-            labels
-                .iter()
-                .filter_map(|label| label.get("name").and_then(|n| n.as_str()))
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default())
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.get("name").and_then(|n| n.as_str()))
+        .map(String::from)
+        .collect())
 }
 
 /// Result of last-tag resolution: the tag itself and the prefix that produced it.

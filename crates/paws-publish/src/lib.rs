@@ -216,13 +216,24 @@ pub struct UploadCredentials {
 
 impl UploadCredentials {
     pub fn has_access_key(&self) -> bool {
-        self.access_key.as_ref().is_some_and(|value| !value.trim().is_empty())
+        self.access_key
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
     }
 
     pub fn has_user_pass(&self) -> bool {
-        let has_user = self.username.as_ref().is_some_and(|value| !value.trim().is_empty());
-        let has_pass = self.password.as_ref().is_some_and(|value| !value.trim().is_empty());
-        let has_team = self.team.as_ref().is_some_and(|value| !value.trim().is_empty());
+        let has_user = self
+            .username
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let has_pass = self
+            .password
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let has_team = self
+            .team
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
         has_user && has_pass && has_team
     }
 
@@ -286,15 +297,33 @@ pub fn resolve_upload_credentials(
     if access_key.is_some() {
         return Ok(UploadCredentials {
             access_key,
-            username: env.get("USERNAME").filter(|value| !value.trim().is_empty()).cloned(),
-            password: env.get("PASSWORD").filter(|value| !value.trim().is_empty()).cloned(),
-            team: env.get("TEAM").filter(|value| !value.trim().is_empty()).cloned(),
+            username: env
+                .get("USERNAME")
+                .filter(|value| !value.trim().is_empty())
+                .cloned(),
+            password: env
+                .get("PASSWORD")
+                .filter(|value| !value.trim().is_empty())
+                .cloned(),
+            team: env
+                .get("TEAM")
+                .filter(|value| !value.trim().is_empty())
+                .cloned(),
         });
     }
 
-    let username = env.get("USERNAME").filter(|value| !value.trim().is_empty()).cloned();
-    let password = env.get("PASSWORD").filter(|value| !value.trim().is_empty()).cloned();
-    let team = env.get("TEAM").filter(|value| !value.trim().is_empty()).cloned();
+    let username = env
+        .get("USERNAME")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
+    let password = env
+        .get("PASSWORD")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
+    let team = env
+        .get("TEAM")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
     if username.is_some() || password.is_some() || team.is_some() {
         if username.is_some() && password.is_some() && team.is_some() {
             return Ok(UploadCredentials {
@@ -329,8 +358,9 @@ pub fn validate_mod_package(
         });
     }
 
-    let bytes = std::fs::read(package_path)
-        .map_err(|error| anyhow::anyhow!("failed to read package {}: {error}", package_path.display()))?;
+    let bytes = std::fs::read(package_path).map_err(|error| {
+        anyhow::anyhow!("failed to read package {}: {error}", package_path.display())
+    })?;
     if bytes.is_empty() {
         return Ok(ValidationResult {
             ok: false,
@@ -400,7 +430,9 @@ pub fn publish_mod_package(
     if !validation.ok {
         anyhow::bail!(
             "upload blocked: {}",
-            validation.reason.unwrap_or_else(|| "validation failed".to_string())
+            validation
+                .reason
+                .unwrap_or_else(|| "validation failed".to_string())
         );
     }
 
@@ -412,11 +444,20 @@ pub fn publish_mod_package(
     let publish_id = if dry_run {
         None
     } else {
-        Some(format!("{}-{}-{}", provider.as_str(), metadata.name, metadata.version))
+        Some(format!(
+            "{}-{}-{}",
+            provider.as_str(),
+            metadata.name,
+            metadata.version
+        ))
     };
 
     Ok(UploadResult {
-        status: if dry_run { "dry-run".to_string() } else { "uploaded".to_string() },
+        status: if dry_run {
+            "dry-run".to_string()
+        } else {
+            "uploaded".to_string()
+        },
         provider,
         validation_result: validation,
         upload_url,
@@ -484,7 +525,10 @@ pub fn run_valheim_mod_pipeline(
         ValidationResult {
             ok: false,
             provider,
-            reason: Some(format!("package was not generated at {}", package_path.display())),
+            reason: Some(format!(
+                "package was not generated at {}",
+                package_path.display()
+            )),
             package_path: package_path.to_string_lossy().to_string(),
         }
     };

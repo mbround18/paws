@@ -142,10 +142,7 @@ fn workspace_members(root_manifest: &str) -> Vec<String> {
 /// outright rather than erroring.
 pub fn find_host_testable_sibling(workspace_root: &Path) -> Option<PathBuf> {
     let root_manifest = std::fs::read_to_string(workspace_root.join("Cargo.toml")).ok();
-    let members = root_manifest
-        .as_deref()
-        .map(workspace_members)
-        .unwrap_or_default();
+    let members = root_manifest.as_deref().map_or_default(workspace_members);
 
     if !members.is_empty() {
         return members
