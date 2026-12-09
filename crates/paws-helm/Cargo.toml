@@ -15,7 +15,7 @@ workspace = true
 paws-core = { path = "../paws-core" }
 anyhow.workspace = true
 serde.workspace = true
-serde_yaml = "0.9"
+serde-saphyr = "3.0.0"
 
 [dev-dependencies]
 paws-core = { path = "../paws-core", features = ["testing"] }

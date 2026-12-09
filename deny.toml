@@ -22,6 +22,12 @@ ignore = [
     # an RSA decryption path — at which point this entry must be removed, not
     # re-justified.
     "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0543 — `chrono` is unmaintained (informational, not a
+    # vulnerability). It is pulled in by `rmcp` and `schemars` as well as
+    # paws-dagger's single `Utc::now()` timestamp, so dropping our own use
+    # would not remove it from the tree. Revisit when rmcp/schemars move to
+    # `jiff` or `time`.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

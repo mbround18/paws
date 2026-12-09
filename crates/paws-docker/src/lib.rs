@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::Value as JsonValue;
+use serde_saphyr as serde_yaml;
 
 const DEFAULT_DOCKERFILE: &str = "./Dockerfile";
 const DEFAULT_CONTEXT: &str = ".";
@@ -58,6 +60,40 @@ struct ComposeFile {
     services: HashMap<String, ComposeService>,
 }
 
+/// Just the `services:` keys of a compose file, in document order.
+#[derive(Debug, Default, Deserialize)]
+struct ServiceOrder {
+    #[serde(default)]
+    services: OrderedKeys,
+}
+
+/// A mapping's keys in the order they appear; values are skipped.
+#[derive(Debug, Default)]
+struct OrderedKeys(Vec<String>);
+
+impl<'de> Deserialize<'de> for OrderedKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeysVisitor {
+            type Value = OrderedKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, serde::de::IgnoredAny)) = map.next_entry::<String, _>()? {
+                    keys.push(key);
+                }
+                Ok(OrderedKeys(keys))
+            }
+        }
+        deserializer.deserialize_map(KeysVisitor)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ComposeService {
     #[serde(default)]
@@ -85,7 +121,7 @@ enum ComposeBuildField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum ComposeBuildArgs {
-    Map(HashMap<String, serde_yaml::Value>),
+    Map(HashMap<String, JsonValue>),
     List(Vec<String>),
 }
 
@@ -107,8 +143,8 @@ fn parse_build_args(args: Option<ComposeBuildArgs>) -> Vec<(String, String)> {
             .into_iter()
             .map(|(k, v)| {
                 let value = match v {
-                    serde_yaml::Value::String(s) => s,
-                    other => serde_yaml::to_string(&other)
+                    JsonValue::String(s) => s,
+                    other => serde_json::to_string(&other)
                         .unwrap_or_default()
                         .trim()
                         .to_string(),
@@ -134,20 +170,13 @@ pub fn parse_docker_compose(compose_path: &Path, image_name: &str) -> ComposeRes
     let Ok(raw) = std::fs::read_to_string(compose_path) else {
         return ComposeResolution::default();
     };
-    // serde_yaml::Mapping preserves document order, matching the TS source's
+    // Service names in document order, matching the TS source's
     // `Object.values(compose.services)` iteration over insertion order.
-    let ordered_names: Vec<String> = match serde_yaml::from_str::<serde_yaml::Value>(&raw) {
-        Ok(serde_yaml::Value::Mapping(top)) => top
-            .get("services")
-            .and_then(|v| v.as_mapping())
-            .map(|services| {
-                services
-                    .keys()
-                    .filter_map(|k| k.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => return ComposeResolution::default(),
+    // Deserialized into `OrderedKeys` (not `serde_json::Value`, whose map
+    // is a sorted BTreeMap without the `preserve_order` feature).
+    let ordered_names: Vec<String> = match serde_yaml::from_str::<ServiceOrder>(&raw) {
+        Ok(order) => order.services.0,
+        Err(_) => return ComposeResolution::default(),
     };
 
     let compose: ComposeFile = match serde_yaml::from_str(&raw) {
@@ -1470,6 +1499,23 @@ mod tests {
 
         let unmatched = parse_docker_compose(&compose, "ghcr.io/example/nonexistent");
         assert_eq!(unmatched, ComposeResolution::default());
+    }
+
+    #[test]
+    fn compose_service_iteration_follows_file_order_not_alphabetical() {
+        // Both services match; "zeta" comes first in the file but last
+        // alphabetically, so it must win.
+        let dir = std::env::temp_dir().join(format!("paws-docker-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compose = dir.join("compose.yml");
+        std::fs::write(
+            &compose,
+            "services:\n  zeta:\n    image: ghcr.io/example/app:1\n    build: ./zeta\n  alpha:\n    image: ghcr.io/example/app:1\n    build: ./alpha\n",
+        )
+        .unwrap();
+        let resolved = parse_docker_compose(&compose, "ghcr.io/example/app");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(resolved.context.as_deref(), Some("./zeta"));
     }
 
     #[test]

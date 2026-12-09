@@ -11,6 +11,8 @@
 //! ships.
 
 use anyhow::Context;
+use serde_json::Value as JsonValue;
+use serde_saphyr as serde_yaml;
 
 const EMBEDDED_ACTIONS: &[(&str, &str)] = &[(
     "paws-up",
@@ -56,7 +58,7 @@ struct RawInput {
     #[serde(default)]
     required: bool,
     #[serde(default)]
-    default: Option<serde_yaml::Value>,
+    default: Option<JsonValue>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -80,12 +82,12 @@ struct RawActionManifest {
 /// A YAML scalar default (e.g. `default: "latest"`) renders as its plain
 /// string; anything non-scalar (unusual for an action input, but not
 /// impossible) falls back to its YAML text rather than being dropped.
-fn default_to_string(value: serde_yaml::Value) -> String {
+fn default_to_string(value: JsonValue) -> String {
     match value {
-        serde_yaml::Value::String(s) => s,
-        serde_yaml::Value::Bool(b) => b.to_string(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        other => serde_yaml::to_string(&other)
+        JsonValue::String(s) => s,
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Number(n) => n.to_string(),
+        other => serde_json::to_string(&other)
             .unwrap_or_default()
             .trim()
             .to_string(),

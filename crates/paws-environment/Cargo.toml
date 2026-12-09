@@ -23,7 +23,7 @@ serde.workspace = true
 # does (reqwest's own rustls-tls linkage doesn't auto-install one) —
 # `rust_crypto` uses the pure-Rust `rsa`/`sha2` crates instead, with no
 # dependency on any such global state.
-jsonwebtoken = { version = "11", default-features = false, features = [
+jsonwebtoken = { version = "12", default-features = false, features = [
   "use_pem",
   "rust_crypto",
 ] }
