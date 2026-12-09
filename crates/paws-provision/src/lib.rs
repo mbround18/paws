@@ -212,6 +212,10 @@ pub async fn install_rust() -> Result<()> {
 /// (ported intent of `setupNode`: ensure pnpm is present and activated, not
 /// reinstall Node itself — see this crate's module doc on scope).
 pub async fn install_node() -> Result<()> {
+    // Node 25+ no longer bundles corepack; install it from npm when missing.
+    if run_command("corepack", &["--version"]).await.is_err() {
+        run_command("npm", &["install", "--global", "corepack@latest"]).await?;
+    }
     run_command("corepack", &["enable"]).await?;
     run_command("corepack", &["prepare", "pnpm@latest", "--activate"]).await
 }
