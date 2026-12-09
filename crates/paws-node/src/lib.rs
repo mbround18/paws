@@ -19,6 +19,11 @@ pub enum PackageManager {
     Bun,
 }
 
+/// Enables corepack, installing it from npm first on Node 25+ images, which
+/// no longer bundle it.
+pub const COREPACK_SETUP: &str =
+    "command -v corepack >/dev/null || npm install --global corepack@latest && corepack enable";
+
 impl PackageManager {
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -111,12 +116,13 @@ impl PackageManager {
     }
 
     /// Setup command to run once before `install_args`, if any. `corepack`
-    /// (bundled with Node 16.9+) manages yarn/pnpm at pinned versions; bun
-    /// isn't a corepack-managed package manager, so its own base image is
-    /// expected to already have it (see [`Self::base_image`]).
+    /// manages yarn/pnpm at the versions `packageManager` pins. Node 16.9–24
+    /// bundle it; Node 25+ dropped it, so it is installed from npm when the
+    /// image lacks it. bun isn't a corepack-managed package manager, so its
+    /// own base image is expected to already have it (see [`Self::base_image`]).
     pub fn setup_args(&self) -> Option<Vec<&'static str>> {
         match self {
-            Self::Yarn | Self::Pnpm => Some(vec!["corepack", "enable"]),
+            Self::Yarn | Self::Pnpm => Some(vec!["sh", "-c", COREPACK_SETUP]),
             Self::Npm | Self::Bun => None,
         }
     }
@@ -460,7 +466,7 @@ mod tests {
     fn dagger_pipeline_args_use_the_right_base_image_and_install_command() {
         let pnpm_args = dagger_pipeline_args(&project_for(PackageManager::Pnpm), "/host/src");
         assert_eq!(pnpm_args[2], "--address=node:lts-trixie");
-        assert!(pnpm_args.contains(&"--args=corepack,enable".to_string()));
+        assert!(pnpm_args.contains(&format!("--args=sh,-c,{COREPACK_SETUP}")));
         assert!(pnpm_args.contains(&"--args=pnpm,install,--frozen-lockfile".to_string()));
         assert!(pnpm_args.contains(&"--args=pnpm,run,build".to_string()));
         assert!(pnpm_args.contains(&"--args=pnpm,run,test".to_string()));
@@ -469,7 +475,7 @@ mod tests {
         let bun_args = dagger_pipeline_args(&project_for(PackageManager::Bun), "/host/src");
         assert_eq!(bun_args[2], "--address=oven/bun:1-debian");
         // bun has no setup_args (no corepack step) — first with-exec is install.
-        assert!(!bun_args.contains(&"--args=corepack,enable".to_string()));
+        assert!(!bun_args.iter().any(|a| a.contains("corepack")));
         assert!(bun_args.contains(&"--args=bun,install,--frozen-lockfile".to_string()));
 
         let npm_args = dagger_pipeline_args(&project_for(PackageManager::Npm), "/host/src");
