@@ -10,6 +10,15 @@ FROM messense/rust-musl-cross:x86_64-musl
 
 WORKDIR /src
 
+# The base image's stable lags rustc releases by months, and paws uses
+# std APIs newer than it carries (Option::map_or_default, stable 1.97).
+# Reinstall current stable so musl builds match the rust:1 builders; an
+# in-place `rustup update` fails because the image strips component docs.
+RUN rustup toolchain uninstall stable \
+    && rustup toolchain install stable --no-self-update --profile minimal \
+       --component rustfmt,clippy --target x86_64-unknown-linux-musl \
+    && rustup default stable
+
 # Release-metadata ARGs/LABEL come last, deliberately — see
 # builders/linux-gnu/Dockerfile's comment on why (BuildKit cache
 # invalidation cascades downstream from whichever layer's inputs changed;
