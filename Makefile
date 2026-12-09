@@ -1,4 +1,4 @@
-.PHONY: build release fixtures clean complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
+.PHONY: ci ci-e2e ci-all build release fixtures clean complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
 
 PARALLEL ?= 4
 
@@ -17,6 +17,25 @@ PAWS_IMAGES := \
 
 build:
 	cargo build --workspace
+
+# The CI gate, run locally before pushing. `ci` is the "build, test, lint"
+# job of .github/workflows/ci.yaml step for step (keep the two in sync);
+# `ci-e2e` is the "paws ci end-to-end (dagger)" job via the same script CI
+# calls. `ci-all` is both: what the required checks and a release run.
+ci:
+	cargo fetch --locked
+	cargo build --workspace
+	cargo test --workspace
+	cargo clippy --workspace --all-targets
+	./scripts/check-dagger-callsites.sh
+	@if cargo deny --version >/dev/null 2>&1; then cargo deny check; else echo "cargo-deny not installed, CI will run it; install with: cargo install cargo-deny --locked"; fi
+
+ci-e2e:
+	cargo build -p paws-cli
+	./scripts/ci-e2e.sh all
+
+ci-all: ci ci-e2e
+
 
 release:
 	cargo build --workspace --release

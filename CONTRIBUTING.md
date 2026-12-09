@@ -2,16 +2,20 @@
 
 ## Before opening a PR
 
-`.github/workflows/ci.yaml` is the actual gate — run the same checks locally before pushing:
+`.github/workflows/ci.yaml` is the actual gate. Run the same checks locally before pushing:
 
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-./scripts/check-dagger-callsites.sh
+make ci        # the "build, test, lint" job: fetch --locked, build, test, clippy, call-site lint, cargo-deny
+make ci-e2e    # the "paws ci end-to-end (dagger)" job, via scripts/ci-e2e.sh (the script CI calls)
+make ci-all    # both: what the required checks and a release run
 ```
 
-The last one enforces [ADR 0001](docs/adr/0001-route-container-execution-through-dagger.md): no
+`make ci-e2e` needs Docker and the `dagger` CLI, and it pulls the same floating toolchain images CI
+does (`node:lts-trixie`, `rust:1-bookworm`, ...). That makes it the place an upstream image change
+shows up before a release, like Node 25 dropping `corepack`. Run one leg with
+`./scripts/ci-e2e.sh node`. `make fixtures` is the wider gauntlet over every example.
+
+The call-site lint enforces [ADR 0001](docs/adr/0001-route-container-execution-through-dagger.md): no
 `Command::new("dagger"/"docker"/"cross")` outside `crates/paws-dagger` (`paws-docker`'s e2e tests
 excepted). See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for crate layout and architecture, and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's planned versus already wired.
