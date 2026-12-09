@@ -128,7 +128,7 @@ mod tests {
     fn pipeline_installs_hex_and_rebar_before_fetching_deps() {
         let args = dagger_pipeline_args("/host/src");
         assert_eq!(args[0], "container");
-        assert_eq!(args[2], "--address=elixir:otp-28");
+        assert_eq!(args[2], format!("--address={BASE_IMAGE}"));
         let hex = args
             .iter()
             .position(|a| a == "--args=mix,local.hex,--force")
