@@ -3081,12 +3081,34 @@ pub async fn run_llms_generate(args: GenerateArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Mints a GitHub App installation token and prints *only* the token to
-/// stdout — see [`AuthCommand::GithubApp`]'s doc comment for why (shell
-/// capture via `$(paws auth github-app)`). Diagnostics go to stderr, the
-/// same stdout/stderr split `run_semver` already uses for its version
-/// output.
-pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()> {
+/// What `paws auth github-app` mints a token with: the App's credentials and
+/// the `owner/repo` it is installed on, resolved from the flags with the
+/// `GH_APP_*`/`GITHUB_REPOSITORY` env vars as fallbacks.
+pub struct GithubAppLogin {
+    pub creds: paws_environment::GitHubAppCredentials,
+    pub owner: String,
+    pub repo: String,
+    /// What the token may do: the App's own permissions unless
+    /// `--permission` narrowed them.
+    pub permissions: paws_environment::TokenPermissions,
+}
+
+// By hand, not derived: the credentials hold the App's private key, which
+// must never reach a log or an error message.
+impl std::fmt::Debug for GithubAppLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubAppLogin")
+            .field("owner", &self.owner)
+            .field("repo", &self.repo)
+            .field("permissions", &self.permissions)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolves [`GithubAppLogin`] from `args`, reading the private key file if
+/// one is named. Mints nothing, so callers that must not see the token (the
+/// MCP server's credential check) can mint it themselves and drop it.
+pub async fn resolve_github_app_login(args: GithubAppLoginArgs) -> anyhow::Result<GithubAppLogin> {
     let GithubAppLoginArgs {
         client_id,
         private_key,
@@ -3123,11 +3145,10 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--repository must be \"owner/repo\", got {repository}"))?;
 
-    let creds = paws_environment::GitHubAppCredentials {
-        client_id,
-        private_key_pem,
-    };
-    let token_permissions = if permissions.is_empty() {
+    // `--permission` entries are parsed here, before anything is minted, so a
+    // malformed one fails fast. None means the App's own permission set,
+    // still limited to this one repository.
+    let permissions = if permissions.is_empty() {
         paws_environment::TokenPermissions::AppDefault
     } else {
         paws_environment::TokenPermissions::Custom(
@@ -3137,11 +3158,35 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
                 .collect::<anyhow::Result<_>>()?,
         )
     };
-    let token = paws_environment::mint_github_app_installation_token_with(
-        &creds,
+
+    Ok(GithubAppLogin {
+        creds: paws_environment::GitHubAppCredentials {
+            client_id,
+            private_key_pem,
+        },
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        permissions,
+    })
+}
+
+/// Mints a GitHub App installation token and prints *only* the token to
+/// stdout — see [`AuthCommand::GithubApp`]'s doc comment for why (shell
+/// capture via `$(paws auth github-app)`). Diagnostics go to stderr, the
+/// same stdout/stderr split `run_semver` already uses for its version
+/// output.
+pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()> {
+    let GithubAppLogin {
+        creds,
         owner,
         repo,
-        &token_permissions,
+        permissions,
+    } = resolve_github_app_login(args).await?;
+    let token = paws_environment::mint_github_app_installation_token_with(
+        &creds,
+        &owner,
+        &repo,
+        &permissions,
     )
     .await?;
 
