@@ -18,6 +18,16 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# sccache for the jobs that run cargo on the runner (scripts/sccache-env.sh).
+# None of these is a credential; the keys are handed only to each job's
+# "Set up sccache" step. Pull requests read the cache and never write it.
+env:
+  SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+  SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
+  SCCACHE_S3_KEY_PREFIX: ${{ vars.SCCACHE_S3_KEY_PREFIX }}
+  SCCACHE_REGION: us-east-1
+  SCCACHE_S3_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+
 jobs:
   changes:
     name: determine changed scope
@@ -158,6 +168,18 @@ jobs:
           cache-targets: true
           shared-key: paws-rust-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
+      # After rust-cache, so its cache key is computed without RUSTC_WRAPPER.
+      # Key per event: the read-write key only on a push to main, the
+      # read-only one only on a pull request, nothing otherwise. That covers
+      # release.yaml calling this workflow (a tag push or workflow_dispatch),
+      # whose builds stay uncached, and fork PRs, which get no secrets. With
+      # no key the script prints a note and changes nothing.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+
       - name: Fetch dependencies
         run: cargo fetch --locked
 
@@ -192,6 +214,14 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
+        # Runs in its own container and compiles nothing; keep the runner's
+        # sccache wrapper path out of it.
+        env:
+          RUSTC_WRAPPER: ""
+
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
 
   # spec.md FR-008: `paws ci --toolchain node`, `--toolchain rust`, and
   # `--toolchain python` must each be exercised end-to-end against a real
@@ -219,6 +249,13 @@ jobs:
           cache-targets: true
           shared-key: paws-rust-e2e-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
+      # Same key selection as the `test` job's step.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+
       - name: Fetch dependencies
         run: cargo fetch --locked
 
@@ -244,6 +281,10 @@ jobs:
 
       - name: paws ci --toolchain rust --coverage (examples/rust-coverage-fixture)
         run: scripts/ci-e2e.sh coverage
+
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
 
   # The same FR-008 "exercised end-to-end against a real fixture, not just
   # unit-tested" rule as `ci-e2e` above, for the JVM/Ruby/PHP/.NET/Elixir
@@ -289,6 +330,13 @@ jobs:
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Same key selection as the `test` job's step.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+
       - name: Build paws
         run: cargo build -p paws-cli
 
@@ -298,6 +346,10 @@ jobs:
       - name: paws ci --toolchain ${{ matrix.toolchain }} (examples/${{ matrix.fixture }})
         working-directory: examples/${{ matrix.fixture }}
         run: ../../target/debug/paws ci --toolchain ${{ matrix.toolchain }}
+
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
 
   # specs/006-paws-doesn-expose FR-004/SC-001/SC-003: proves, against real
   # GitHub-hosted runners (not a unit test injecting env vars directly), that
@@ -331,6 +383,13 @@ jobs:
 
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Same key selection as the `test` job's step.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       # Builds the `paws` binary under test from *this branch's own source*,
       # not a published release — actions/paws-up (used elsewhere for real
@@ -412,6 +471,10 @@ jobs:
           name: paws-engine-state
           path: paws-artifacts/**
 
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
+
   github-actions-cache-e2e-warm:
     name: GitHub Actions cache backend (real runner, warm)
     needs: github-actions-cache-e2e-cold
@@ -428,6 +491,13 @@ jobs:
 
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Same key selection as the `test` job's step.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       # Same rationale as the cold job above: build from source, not a
       # published release, so this validates the fix actually on this branch.
@@ -589,6 +659,10 @@ jobs:
             echo "::warning::warm run (${warm}s) was not faster than cold run (${cold}s) — investigate if this persists across multiple runs"
           fi
 
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
+
   # Regenerates llms.txt (docs/ROADMAP.md's `paws llms generate`) and
   # commits it back to main via the Contents API — the same
   # get_content/put_content pattern `paws helm --publish` already uses for
@@ -626,6 +700,13 @@ jobs:
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Same key selection as the `test` job's step.
+      - name: Set up sccache
+        run: scripts/sccache-env.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+
       - name: Build paws
         run: cargo build -p paws-cli
 
@@ -634,3 +715,7 @@ jobs:
         env:
           GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: sccache stats
+        if: always()
+        run: scripts/sccache-env.sh summary
