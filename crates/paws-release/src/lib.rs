@@ -412,17 +412,78 @@ pub async fn package_zip(working_dir: &Path, archive_path: &Path, files: &[Strin
     Ok(())
 }
 
-/// Release ids in a `GET /releases` payload whose `tag_name` is `tag`.
+/// One release in a `GET /releases` listing, reduced to what the
+/// duplicate-detection and draft rules decide on. Parsed by a pure function
+/// so those rules are testable without standing up a fixture server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseRef {
+    id: u64,
+    draft: bool,
+}
+
+/// Every release in a `GET /releases` payload whose `tag_name` is `tag`,
+/// drafts included.
 ///
-/// Split out as a pure function so the duplicate-detection rule is testable
-/// without standing up a fixture server.
-fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
+/// The listing is the only way to find a draft by tag: `GET
+/// /releases/tags/{tag}` returns only published releases, so a draft is a
+/// 404 there even though it exists. Listing drafts needs push access.
+fn release_refs_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<ReleaseRef> {
     body.as_array()
         .into_iter()
         .flatten()
         .filter(|release| release.get("tag_name").and_then(serde_json::Value::as_str) == Some(tag))
-        .filter_map(|release| release.get("id").and_then(serde_json::Value::as_u64))
+        .filter_map(|release| {
+            let id = release.get("id").and_then(serde_json::Value::as_u64)?;
+            let draft = release
+                .get("draft")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Some(ReleaseRef { id, draft })
+        })
         .collect()
+}
+
+/// What `paws release publish` should do for a tag, given every release
+/// that points at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishTarget {
+    /// Flip this draft to published.
+    Draft(u64),
+    /// Already published; nothing to do.
+    AlreadyPublished(u64),
+}
+
+/// Picks the release `paws release publish` acts on. A lone draft is
+/// published; a lone published release is a no-op, so re-running the
+/// publish step is safe. Anything else is an error rather than a guess:
+/// no release means the upload legs never ran, and more than one means a
+/// create-race split the assets, which the verify gate should have stopped.
+fn select_release_to_publish(releases: &[ReleaseRef], tag: &str) -> Result<PublishTarget> {
+    match releases {
+        [] => anyhow::bail!(
+            "no release (draft or published) found for tag {tag}; run `paws release --draft \
+             --tag {tag}` for each target first"
+        ),
+        [only] if only.draft => Ok(PublishTarget::Draft(only.id)),
+        [only] => Ok(PublishTarget::AlreadyPublished(only.id)),
+        many => {
+            let ids: Vec<u64> = many.iter().map(|r| r.id).collect();
+            anyhow::bail!(
+                "{} releases point at tag {tag} ({ids:?}); refusing to publish one of them. \
+                 Remove the duplicates so exactly one release holds every asset, then re-run.",
+                many.len()
+            )
+        }
+    }
+}
+
+/// Outcome of [`GitHubReleaseClient::publish_draft_release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The draft with this id was published.
+    Published(u64),
+    /// The release with this id was already published; nothing changed.
+    AlreadyPublished(u64),
 }
 
 /// Whether a `POST /releases`' `422 Unprocessable Entity` body is GitHub's
@@ -560,7 +621,42 @@ impl GitHubReleaseClient {
     /// just created). Rather than treat that 422 as fatal, re-fetch by tag —
     /// the losing leg still gets a valid release id to upload its asset to.
     pub async fn get_or_create_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
-        if let Some(id) = self.fetch_release_by_tag(tag).await? {
+        self.get_or_create_release_as(tag, prerelease, false).await
+    }
+
+    /// Same as [`get_or_create_release`](Self::get_or_create_release), but a
+    /// release it creates is a **draft**, so assets can be added to it before
+    /// it is published — the only order GitHub's immutable releases allow.
+    /// Publish it afterwards with
+    /// [`publish_draft_release`](Self::publish_draft_release).
+    ///
+    /// The lookup lists releases instead of using `GET /releases/tags/{tag}`,
+    /// which never returns drafts: the second matrix leg would otherwise miss
+    /// the first leg's draft and create another. An existing release for the
+    /// tag is reused whether it is a draft or not, lowest id first — the same
+    /// rule [`converge_on_one_release`](Self::converge_on_one_release) uses —
+    /// so a re-run against an already-published tag still behaves as before.
+    pub async fn get_or_create_draft_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
+        self.get_or_create_release_as(tag, prerelease, true).await
+    }
+
+    /// The existing release a create should reuse: by tag for published
+    /// releases, by listing when drafts have to be visible too.
+    async fn find_existing_release(&self, tag: &str, include_drafts: bool) -> Result<Option<u64>> {
+        if include_drafts {
+            Ok(self.release_ids_for_tag(tag).await?.into_iter().min())
+        } else {
+            self.fetch_release_by_tag(tag).await
+        }
+    }
+
+    async fn get_or_create_release_as(
+        &self,
+        tag: &str,
+        prerelease: bool,
+        draft: bool,
+    ) -> Result<u64> {
+        if let Some(id) = self.find_existing_release(tag, draft).await? {
             return Ok(id);
         }
 
@@ -568,6 +664,7 @@ impl GitHubReleaseClient {
         let body = serde_json::json!({
             "tag_name": tag,
             "name": tag,
+            "draft": draft,
             "prerelease": prerelease,
             "generate_release_notes": true,
         });
@@ -581,12 +678,15 @@ impl GitHubReleaseClient {
         if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             let text = response.text().await.unwrap_or_default();
             if is_tag_already_exists_error(&text) {
-                return self.fetch_release_by_tag(tag).await?.with_context(|| {
-                    format!(
-                        "release for tag {tag} reported as already existing, but a \
+                return self
+                    .find_existing_release(tag, draft)
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "release for tag {tag} reported as already existing, but a \
                          follow-up fetch found nothing"
-                    )
-                });
+                        )
+                    });
             }
             anyhow::bail!(
                 "failed to create release for tag {tag}: 422 Unprocessable Entity: {text}"
@@ -659,8 +759,18 @@ impl GitHubReleaseClient {
         Ok(created)
     }
 
-    /// Every release id pointing at `tag`. More than one means a create-race.
+    /// Every release id pointing at `tag`, drafts included (given push
+    /// access). More than one means a create-race.
     async fn release_ids_for_tag(&self, tag: &str) -> Result<Vec<u64>> {
+        Ok(self
+            .release_refs_for_tag(tag)
+            .await?
+            .into_iter()
+            .map(|release| release.id)
+            .collect())
+    }
+
+    async fn release_refs_for_tag(&self, tag: &str) -> Result<Vec<ReleaseRef>> {
         let url = format!("{}/releases?per_page=100", self.api_base());
         let response = self
             .auth_headers(self.client.get(&url))
@@ -674,7 +784,7 @@ impl GitHubReleaseClient {
             .json()
             .await
             .context("failed to parse release list")?;
-        Ok(releases_matching_tag(&body, tag))
+        Ok(release_refs_matching_tag(&body, tag))
     }
 
     async fn delete_release(&self, release_id: u64) -> Result<()> {
@@ -723,6 +833,62 @@ impl GitHubReleaseClient {
              release would split the assets across two entries, leaving the published release \
              missing this platform."
         )
+    }
+
+    /// [`verify_asset_published`](Self::verify_asset_published) for the
+    /// draft flow: the release is not published yet, so it cannot be found
+    /// by tag. Instead, exactly one release (draft or not) must point at
+    /// `tag` — a second one means a create-race split the assets — and
+    /// `asset_name` must be on it.
+    pub async fn verify_asset_staged(&self, tag: &str, asset_name: &str) -> Result<()> {
+        let ids = self.release_ids_for_tag(tag).await?;
+        let release = match ids.as_slice() {
+            [] => {
+                anyhow::bail!("no release (draft or published) found for tag {tag} after uploading")
+            }
+            [only] => *only,
+            many => anyhow::bail!(
+                "{asset_name} was uploaded, but {} releases point at tag {tag} ({many:?}). A \
+                 duplicate release splits the assets, leaving the one that gets published \
+                 missing this platform.",
+                many.len()
+            ),
+        };
+        if self
+            .find_existing_asset_id(release, asset_name)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!("{asset_name} was uploaded, but it is not on release {release} for tag {tag}")
+    }
+
+    /// Publishes the draft release for `tag` (`PATCH /releases/{id}` with
+    /// `draft: false`). Only `draft` is sent, so the `prerelease` flag the
+    /// draft was created with is kept. A tag whose release is already
+    /// published is a no-op success; a tag with no release, or with more
+    /// than one, is an error.
+    pub async fn publish_draft_release(&self, tag: &str) -> Result<PublishOutcome> {
+        let releases = self.release_refs_for_tag(tag).await?;
+        let id = match select_release_to_publish(&releases, tag)? {
+            PublishTarget::AlreadyPublished(id) => return Ok(PublishOutcome::AlreadyPublished(id)),
+            PublishTarget::Draft(id) => id,
+        };
+
+        let url = format!("{}/releases/{id}", self.api_base());
+        let response = self
+            .auth_headers(self.client.patch(&url))
+            .json(&serde_json::json!({ "draft": false }))
+            .send()
+            .await
+            .context("failed to publish release")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("failed to publish release {id} for tag {tag}: {status}: {text}");
+        }
+        Ok(PublishOutcome::Published(id))
     }
 
     /// Uploads `file_path` as a release asset, replacing any existing asset
@@ -1406,6 +1572,13 @@ mod tests {
 
     // --- release create-race (v0.0.1-prerelease.40) --------------------------
 
+    fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
+        release_refs_matching_tag(body, tag)
+            .into_iter()
+            .map(|release| release.id)
+            .collect()
+    }
+
     /// The rule every racing leg has to compute identically without talking to
     /// the others: lowest id wins.
     #[test]
@@ -1608,5 +1781,236 @@ mod tests {
         assert!(requests[3].contains("\"parents\":[\"parent-commit-sha\"]"));
         assert!(requests[4].starts_with("PATCH /repos/octo/repo/git/refs/heads/gh-pages"));
         assert!(requests[4].contains("\"sha\":\"new-commit-sha\""));
+    }
+
+    // --- draft releases (immutable-release support) ---------------------------
+
+    fn client_for(addr: std::net::SocketAddr) -> GitHubReleaseClient {
+        GitHubReleaseClient::new("octo".to_string(), "repo".to_string(), "t".to_string())
+            .with_base_url_for_tests(format!("http://{addr}"))
+    }
+
+    /// Drafts only show up in the listing, so the listing parse has to keep
+    /// them and carry the flag; a release with no `draft` field is published.
+    #[test]
+    fn release_listing_keeps_drafts_and_their_flag() {
+        let body = serde_json::json!([
+            {"id": 12, "tag_name": "v1.0.0", "draft": true},
+            {"id": 11, "tag_name": "v1.0.0", "draft": false},
+            {"id": 10, "tag_name": "v1.0.0"},
+            {"id": 9, "tag_name": "v0.9.0", "draft": true},
+        ]);
+        assert_eq!(
+            release_refs_matching_tag(&body, "v1.0.0"),
+            vec![
+                ReleaseRef {
+                    id: 12,
+                    draft: true
+                },
+                ReleaseRef {
+                    id: 11,
+                    draft: false
+                },
+                ReleaseRef {
+                    id: 10,
+                    draft: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_draft_is_selected_for_publishing() {
+        let releases = [ReleaseRef { id: 5, draft: true }];
+        assert_eq!(
+            select_release_to_publish(&releases, "v1.0.0").unwrap(),
+            PublishTarget::Draft(5)
+        );
+    }
+
+    #[test]
+    fn an_already_published_release_is_a_no_op() {
+        let releases = [ReleaseRef {
+            id: 5,
+            draft: false,
+        }];
+        assert_eq!(
+            select_release_to_publish(&releases, "v1.0.0").unwrap(),
+            PublishTarget::AlreadyPublished(5)
+        );
+    }
+
+    #[test]
+    fn publishing_a_tag_with_no_release_is_an_error_naming_the_tag() {
+        let error = select_release_to_publish(&[], "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("v1.0.0"), "{error}");
+        assert!(
+            error.contains("--draft"),
+            "should say how to stage one: {error}"
+        );
+    }
+
+    #[test]
+    fn publishing_refuses_to_pick_between_duplicate_releases() {
+        let releases = [
+            ReleaseRef { id: 5, draft: true },
+            ReleaseRef { id: 6, draft: true },
+        ];
+        let error = select_release_to_publish(&releases, "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[5, 6]"), "{error}");
+    }
+
+    /// The race the draft flow has to survive: leg two must find leg one's
+    /// draft through the listing (the by-tag endpoint can't see it) and
+    /// reuse it instead of creating another.
+    #[tokio::test]
+    async fn draft_create_reuses_an_existing_draft_found_by_listing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": true},
+                {"id": 30, "tag_name": "v0.9.0"},
+            ])],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap();
+        assert_eq!(id, 31);
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1, "no create once a draft exists");
+        assert!(requests[0].starts_with("GET /repos/octo/repo/releases?per_page=100"));
+    }
+
+    #[tokio::test]
+    async fn draft_create_posts_a_draft_when_none_exists() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                // GET /releases -> nothing for this tag yet
+                serde_json::json!([]),
+                // POST /releases -> created
+                serde_json::json!({"id": 40}),
+                // converge: GET /releases -> just ours (three attempts)
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+            ],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0-rc.1", true)
+            .await
+            .unwrap();
+        assert_eq!(id, 40);
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("POST /repos/octo/repo/releases"));
+        assert!(requests[1].contains("\"draft\":true"), "{}", requests[1]);
+        assert!(
+            requests[1].contains("\"prerelease\":true"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_asset_staged_finds_the_asset_on_the_draft() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 9, "name": "paws-x86_64-unknown-linux-musl.zip"}]),
+            ],
+        ));
+
+        client_for(addr)
+            .verify_asset_staged("v1.0.0", "paws-x86_64-unknown-linux-musl.zip")
+            .await
+            .expect("the asset is on the tag's only (draft) release");
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("GET /repos/octo/repo/releases/31/assets"));
+    }
+
+    #[tokio::test]
+    async fn verify_asset_staged_fails_on_a_split_draft() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": true},
+                {"id": 32, "tag_name": "v1.0.0", "draft": true},
+            ])],
+        ));
+
+        let error = client_for(addr)
+            .verify_asset_staged("v1.0.0", "paws-x86_64-unknown-linux-musl.zip")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[31, 32]"), "{error}");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_patches_only_the_draft_flag() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([
+                    {"id": 31, "tag_name": "v1.0.0-rc.1", "draft": true, "prerelease": true}
+                ]),
+                serde_json::json!({"id": 31, "draft": false, "prerelease": true}),
+            ],
+        ));
+
+        let outcome = client_for(addr)
+            .publish_draft_release("v1.0.0-rc.1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::Published(31));
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("PATCH /repos/octo/repo/releases/31 "));
+        assert!(requests[1].contains("{\"draft\":false}"), "{}", requests[1]);
+        assert!(
+            !requests[1].contains("prerelease"),
+            "prerelease must be left as the draft had it: {}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_of_an_already_published_release_sends_no_patch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": false}])],
+        ));
+
+        let outcome = client_for(addr)
+            .publish_draft_release("v1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::AlreadyPublished(31));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 }

@@ -2317,6 +2317,7 @@ pub async fn run_helm(args: HelmArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_lines)]
 pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
     let ReleaseArgs {
+        command,
         target,
         list_targets,
         source,
@@ -2326,9 +2327,14 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         tag,
         prerelease,
         repository,
+        draft,
         no_upload,
         skip_smoke_test,
     } = args;
+
+    if let Some(ReleaseCommand::Publish(publish)) = command {
+        return run_release_publish(publish).await;
+    }
 
     // Answered before any other validation so it works with no other flags —
     // it is a query, not a build.
@@ -2441,6 +2447,35 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
 
     let tag = tag
         .ok_or_else(|| anyhow::anyhow!("--tag is required to upload (or set $GITHUB_REF_NAME)"))?;
+    let (client, repository) = release_client(repository).await?;
+    if draft {
+        let release_id = client.get_or_create_draft_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // The draft can't be found by tag, so check the tag's only release
+        // (draft or not) holds the asset — a second one means a split.
+        client.verify_asset_staged(&tag, &archive).await?;
+        println!(
+            "release: uploaded {archive} to draft release {repository}@{tag}; publish it with \
+             `paws release publish --tag {tag}`"
+        );
+    } else {
+        let release_id = client.get_or_create_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // A successful upload is not the same as a published asset: a
+        // create-race can land it on a duplicate release while this job's own
+        // view stays consistent. Check the release the tag actually resolves to.
+        client.verify_asset_published(&tag, &archive).await?;
+        println!("release: uploaded {archive} to {repository}@{tag}");
+    }
+
+    Ok(())
+}
+
+/// `--repository` (or `$GITHUB_REPOSITORY`) resolved into an authenticated
+/// release client, plus the `owner/repo` string for messages.
+async fn release_client(
+    repository: Option<String>,
+) -> anyhow::Result<(GitHubReleaseClient, String)> {
     let repository = repository
         .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
         .ok_or_else(|| anyhow::anyhow!("--repository is required (or set $GITHUB_REPOSITORY)"))?;
@@ -2448,16 +2483,27 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--repository must be \"owner/repo\", got {repository}"))?;
     let token = paws_environment::resolve_github_token(owner, repo).await?;
-
     let client = GitHubReleaseClient::new(owner.to_string(), repo.to_string(), token);
-    let release_id = client.get_or_create_release(&tag, prerelease).await?;
-    client.upload_asset(release_id, &archive_path).await?;
-    // A successful upload is not the same as a published asset: a
-    // create-race can land it on a duplicate release while this job's own
-    // view stays consistent. Check the release the tag actually resolves to.
-    client.verify_asset_published(&tag, &archive).await?;
-    println!("release: uploaded {archive} to {repository}@{tag}");
+    Ok((client, repository))
+}
 
+/// `paws release publish`: flips the tag's draft release to published.
+async fn run_release_publish(args: ReleasePublishArgs) -> anyhow::Result<()> {
+    let tag = args
+        .tag
+        .or_else(|| std::env::var("GITHUB_REF_NAME").ok())
+        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))?;
+    let (client, repository) = release_client(args.repository).await?;
+    match client.publish_draft_release(&tag).await? {
+        paws_release::PublishOutcome::Published(id) => {
+            println!("release: published draft release {id} for {repository}@{tag}");
+        }
+        paws_release::PublishOutcome::AlreadyPublished(id) => {
+            println!(
+                "release: {repository}@{tag} (release {id}) is already published; nothing to do"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3673,6 +3719,58 @@ mod tests {
     /// `ReleaseArgs.target` is the one field that's genuinely required on
     /// both sides (`target: String` has no clap `default_value` either), so
     /// it's deserialized from `{"target": "x"}` instead of `{}`.
+    /// `paws release publish` is a subcommand of a command that otherwise
+    /// takes only flags; both shapes have to keep parsing.
+    #[test]
+    fn release_parses_both_the_build_flags_and_the_publish_subcommand() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--tag",
+            "v1.0.0",
+            "--draft",
+        ])
+        .expect("build flags still parse");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(args.draft);
+        assert!(args.command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--repository",
+            "octo/repo",
+        ])
+        .expect("publish subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        assert_eq!(publish.tag.as_deref(), Some("v1.0.0"));
+        assert_eq!(publish.repository.as_deref(), Some("octo/repo"));
+    }
+
+    /// The default must not change for existing consumers: no `--draft`
+    /// means a published release, exactly as before.
+    #[test]
+    fn release_is_not_a_draft_by_default() {
+        let release: ReleaseArgs =
+            serde_json::from_str(r#"{"target": "x86_64-unknown-linux-gnu"}"#).unwrap();
+        assert!(!release.draft);
+        assert!(release.command.is_none());
+    }
+
     #[test]
     fn every_tool_args_struct_deserializes_from_an_empty_object() {
         serde_json::from_str::<McpSetupArgs>("{}").expect("McpSetupArgs");

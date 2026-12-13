@@ -162,8 +162,16 @@ Cross-target build, package, and publish a release binary to GitHub Releases
 - `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
 - `--prerelease` — Mark the GitHub Release as a prerelease
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
+- `--draft` — Create (or reuse) the GitHub Release as a draft and upload into it, instead of uploading into a published release. Needed for repos with immutable releases, which reject assets added after publishing: upload every target with --draft, then run `paws release publish`
 - `--no-upload` — Build and package only; skip the GitHub upload
 - `--skip-smoke-test` — Skip the post-build smoke test (not recommended — it's what catches a binary that builds but doesn't actually run)
+
+## paws release publish
+
+Publish the draft GitHub Release for a tag (staged by `paws release --draft`). A no-op if it is already published
+
+- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
+- `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 
 ## paws mcp
 

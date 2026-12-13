@@ -931,7 +931,17 @@ pub struct HelmArgs {
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct ReleaseArgs {
+    /// Follow-up actions on an existing release (`paws release publish`).
+    /// Without one, `paws release` builds and uploads as before.
+    ///
+    /// CLI-only: skipped by serde/schemars, so the MCP `release` tool's
+    /// schema is unchanged.
+    #[command(subcommand)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub command: Option<ReleaseCommand>,
     /// Rust target triple to build, e.g. "x86_64-unknown-linux-gnu".
     /// Must be one of `paws_release::known_targets()` — each maps to a
     /// `./builders/<dir>` Dockerfile the build runs through Dagger.
@@ -986,6 +996,13 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub repository: Option<String>,
+    /// Create (or reuse) the GitHub Release as a draft and upload into it,
+    /// instead of uploading into a published release. Needed for repos with
+    /// immutable releases, which reject assets added after publishing:
+    /// upload every target with --draft, then run `paws release publish`.
+    #[arg(long)]
+    #[serde(default)]
+    pub draft: bool,
     /// Build and package only; skip the GitHub upload.
     #[arg(long)]
     #[serde(default)]
@@ -995,6 +1012,23 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub skip_smoke_test: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ReleaseCommand {
+    /// Publish the draft GitHub Release for a tag (staged by `paws release
+    /// --draft`). A no-op if it is already published.
+    Publish(ReleasePublishArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleasePublishArgs {
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
+    #[arg(long)]
+    pub repository: Option<String>,
 }
 
 impl DockerArgs {
