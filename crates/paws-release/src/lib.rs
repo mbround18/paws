@@ -1622,9 +1622,141 @@ pub enum AssetUploadMode {
     SkipIfExisting,
 }
 
+/// The release tag: `--tag` if given, else `$GITHUB_REF_NAME`, but only when
+/// `$GITHUB_REF` says the run is on a tag. On a branch push or dispatch run
+/// `GITHUB_REF_NAME` is the branch name, and using it would create a release
+/// and a tag called `main`. Takes the env values as arguments so it is pure.
+pub fn resolve_release_tag(
+    explicit: Option<String>,
+    github_ref: Option<&str>,
+    github_ref_name: Option<&str>,
+) -> Result<String> {
+    if let Some(tag) = explicit {
+        return Ok(tag);
+    }
+    let Some(ref_name) = github_ref_name.filter(|name| !name.is_empty()) else {
+        anyhow::bail!("--tag is required (or run on a tag ref, where $GITHUB_REF_NAME is the tag)");
+    };
+    match github_ref {
+        Some(git_ref) if git_ref.starts_with("refs/tags/") => Ok(ref_name.to_string()),
+        Some(git_ref) => anyhow::bail!(
+            "pass --tag; $GITHUB_REF is not a tag ({git_ref}), so $GITHUB_REF_NAME \
+             ({ref_name}) is a branch or PR name, not a release tag"
+        ),
+        None => anyhow::bail!(
+            "pass --tag; $GITHUB_REF is unset, so $GITHUB_REF_NAME ({ref_name}) \
+             can't be confirmed to be a tag"
+        ),
+    }
+}
+
+/// Whether `paws release` uploads the packaged archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadMode {
+    /// `--upload`.
+    Upload,
+    /// `--no-upload`.
+    Skip,
+    /// Neither flag: uploads as before, with a deprecation warning.
+    ImplicitUpload,
+}
+
+impl UploadMode {
+    /// From `--upload`/`--no-upload`. clap rejects both together; over MCP,
+    /// where that check doesn't run, `--no-upload` wins as the safe choice.
+    pub const fn from_flags(upload: bool, no_upload: bool) -> Self {
+        match (upload, no_upload) {
+            (_, true) => Self::Skip,
+            (true, false) => Self::Upload,
+            (false, false) => Self::ImplicitUpload,
+        }
+    }
+
+    pub fn uploads(self) -> bool {
+        self != Self::Skip
+    }
+}
+
+/// The deprecation warning for an upload neither flag asked for, as written
+/// to stderr: a plain line, plus a `::warning::` annotation under Actions.
+pub fn implicit_upload_warning(in_actions: bool) -> String {
+    use std::fmt::Write as _;
+
+    let message = "paws release uploads by default without --upload; this is deprecated \
+                   and a future major release will require --upload (pass --upload to \
+                   keep uploading, or --no-upload to build and package only)";
+    let mut out = format!("warning: {message}\n");
+    if in_actions {
+        let _ = writeln!(out, "::warning title=paws release::{message}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_tag_wins_whatever_the_ref() {
+        let tag = resolve_release_tag(
+            Some("v1.2.3".to_string()),
+            Some("refs/heads/main"),
+            Some("main"),
+        )
+        .unwrap();
+        assert_eq!(tag, "v1.2.3");
+    }
+
+    #[test]
+    fn ref_name_is_the_tag_on_a_tag_ref() {
+        let tag = resolve_release_tag(None, Some("refs/tags/v1.2.3"), Some("v1.2.3")).unwrap();
+        assert_eq!(tag, "v1.2.3");
+    }
+
+    #[test]
+    fn a_branch_ref_name_is_never_a_release_tag() {
+        for git_ref in ["refs/heads/main", "refs/pull/7/merge"] {
+            let err = resolve_release_tag(None, Some(git_ref), Some("main")).unwrap_err();
+            assert!(err.to_string().starts_with("pass --tag"), "{err}");
+        }
+    }
+
+    #[test]
+    fn ref_name_without_a_ref_is_refused() {
+        let err = resolve_release_tag(None, None, Some("main")).unwrap_err();
+        assert!(err.to_string().starts_with("pass --tag"), "{err}");
+    }
+
+    #[test]
+    fn no_tag_anywhere_is_an_error() {
+        assert!(resolve_release_tag(None, Some("refs/tags/v1"), None).is_err());
+        assert!(resolve_release_tag(None, Some("refs/tags/v1"), Some("")).is_err());
+        assert!(resolve_release_tag(None, None, None).is_err());
+    }
+
+    #[test]
+    fn upload_mode_follows_the_flags_and_no_upload_wins() {
+        assert_eq!(UploadMode::from_flags(true, false), UploadMode::Upload);
+        assert_eq!(UploadMode::from_flags(false, true), UploadMode::Skip);
+        assert_eq!(UploadMode::from_flags(true, true), UploadMode::Skip);
+        assert_eq!(
+            UploadMode::from_flags(false, false),
+            UploadMode::ImplicitUpload
+        );
+        assert!(UploadMode::ImplicitUpload.uploads());
+        assert!(UploadMode::Upload.uploads());
+        assert!(!UploadMode::Skip.uploads());
+    }
+
+    #[test]
+    fn implicit_upload_warning_annotates_only_under_actions() {
+        let plain = implicit_upload_warning(false);
+        assert!(plain.starts_with("warning: "));
+        assert!(plain.contains("--upload"));
+        assert!(!plain.contains("::warning"));
+        let actions = implicit_upload_warning(true);
+        assert!(actions.contains("\n::warning title=paws release::"));
+    }
 
     #[test]
     fn github_rewrites_an_asset_name_the_way_it_stores_it() {

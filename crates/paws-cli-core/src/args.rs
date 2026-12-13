@@ -948,7 +948,7 @@ pub struct HelmArgs {
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ReleaseArgs {
     /// Follow-up actions on an existing release (`paws release publish`).
-    /// Without one, `paws release` builds and uploads as before.
+    /// Without one, `paws release` builds and (with `--upload`) uploads.
     ///
     /// CLI-only: skipped by serde/schemars, so the MCP `release` tool's
     /// schema is unchanged.
@@ -998,7 +998,8 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub local_build: bool,
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     #[serde(default)]
     pub tag: Option<String>,
@@ -1019,7 +1020,14 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub draft: bool,
-    /// Build and package only; skip the GitHub upload.
+    /// Upload the packaged archive to the GitHub Release. Uploading without
+    /// it still works but is deprecated (it prints a warning); a future
+    /// major release will require it.
+    #[arg(long, conflicts_with = "no_upload")]
+    #[serde(default)]
+    pub upload: bool,
+    /// Build and package only; skip the GitHub upload. Wins if both this
+    /// and --upload arrive (over MCP, which skips clap's conflict check).
     #[arg(long)]
     #[serde(default)]
     pub no_upload: bool,
@@ -1043,7 +1051,8 @@ pub enum ReleaseCommand {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReleasePublishArgs {
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     pub tag: Option<String>,
     /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
@@ -1063,7 +1072,8 @@ pub struct ReleasePublishArgs {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReleaseManifestArgs {
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     pub tag: Option<String>,
     /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.

@@ -215,7 +215,7 @@ jobs:
       # GitHub's immutable releases reject assets added to a published
       # release, so uploading leg by leg into a published one can't work
       # once immutability is on.
-      - name: paws release --draft --target ${{ matrix.target }}
+      - name: paws release --draft --upload --target ${{ matrix.target }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -241,6 +241,7 @@ jobs:
             --target ${{ matrix.target }} \
             --tag "$RELEASE_TAG" \
             --draft \
+            --upload \
             $prerelease_flag
 
   # The release's own job statuses are not sufficient evidence that it
