@@ -194,6 +194,13 @@ pub struct GithubAppLoginArgs {
     #[arg(long)]
     #[serde(default)]
     pub repository: Option<String>,
+    /// Narrow the token to these permissions, as NAME=LEVEL (e.g.
+    /// `--permission contents=write --permission packages=write`).
+    /// Repeatable. Without it the token carries the App's own permissions.
+    /// Either way the token only covers --repository.
+    #[arg(long = "permission", value_name = "NAME=LEVEL")]
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -416,6 +423,13 @@ pub struct CiArgs {
     #[arg(long)]
     #[serde(default)]
     pub export: Option<String>,
+    /// Build without sccache even when `SCCACHE_BUCKET` and the
+    /// `SCCACHE_AWS_*` keys are set — only valid with `--toolchain rust`. With both set (and no
+    /// flag), cargo runs through sccache against that S3-compatible bucket;
+    /// see the README's Rust section.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_sccache: bool,
 }
 
 /// `paws run`: see `paws_run` for why it exists.
@@ -931,7 +945,17 @@ pub struct HelmArgs {
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct ReleaseArgs {
+    /// Follow-up actions on an existing release (`paws release publish`).
+    /// Without one, `paws release` builds and uploads as before.
+    ///
+    /// CLI-only: skipped by serde/schemars, so the MCP `release` tool's
+    /// schema is unchanged.
+    #[command(subcommand)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub command: Option<ReleaseCommand>,
     /// Rust target triple to build, e.g. "x86_64-unknown-linux-gnu".
     /// Must be one of `paws_release::known_targets()` — each maps to a
     /// `./builders/<dir>` Dockerfile the build runs through Dagger.
@@ -986,6 +1010,15 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub repository: Option<String>,
+    /// Create (or reuse) the GitHub Release as a draft and upload into it,
+    /// instead of uploading into a published release. Needed for repos with
+    /// immutable releases, which reject assets added after publishing:
+    /// upload every target with --draft, then run `paws release publish`.
+    /// A tag whose release is already published is an error: it is
+    /// immutable, so cut a new tag rather than re-uploading.
+    #[arg(long)]
+    #[serde(default)]
+    pub draft: bool,
     /// Build and package only; skip the GitHub upload.
     #[arg(long)]
     #[serde(default)]
@@ -995,6 +1028,47 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub skip_smoke_test: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ReleaseCommand {
+    /// Publish the draft GitHub Release for a tag (staged by `paws release
+    /// --draft`). A no-op if it is already published.
+    Publish(ReleasePublishArgs),
+    /// Print the tag's release id and every asset's sha256 digest as JSON
+    /// (`{"release_id": .., "assets": {name: "sha256:.."}}`), to pass back to
+    /// `paws release publish --expect-release-id/--expect-assets`.
+    Manifest(ReleaseManifestArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleasePublishArgs {
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// Refuse to publish unless the tag's release has this id (from
+    /// `paws release manifest`). Requires --expect-assets.
+    #[arg(long, requires = "expect_assets")]
+    pub expect_release_id: Option<u64>,
+    /// Refuse to publish unless the release's assets are exactly these: a
+    /// JSON object of asset name to "sha256:..." digest (the `assets` of
+    /// `paws release manifest`), inline or as `@path` to a file. Requires
+    /// --expect-release-id.
+    #[arg(long, requires = "expect_release_id")]
+    pub expect_assets: Option<String>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleaseManifestArgs {
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
+    #[arg(long)]
+    pub repository: Option<String>,
 }
 
 impl DockerArgs {

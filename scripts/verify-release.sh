@@ -15,12 +15,19 @@
 #   1. exactly one release points at the tag (a create-race leaves two)
 #   2. every target `paws release` knows about has an archive attached
 #   3. each binary really is the architecture its filename claims
+#   4. (with RELEASE_MANIFEST) the release is the one snapshotted before these
+#      checks: same release id, same asset names, and every downloaded
+#      archive's sha256 equals the snapshot digest. `publish` re-checks the
+#      same snapshot, so an asset swapped and swapped back between the
+#      snapshot and the publish cannot pass with checks run on other bytes.
 #
 # The target list comes from `paws release --list-targets`, not from a copy
 # kept here — the workflow matrix and the code already disagreeing is the exact
 # class of drift this repo has been removing.
 #
 # Usage: scripts/verify-release.sh <tag> [path-to-paws-binary]
+#   RELEASE_MANIFEST  optional path to the JSON `paws release manifest --tag`
+#                     printed ({"release_id": N, "assets": {name: "sha256:.."}}).
 set -uo pipefail
 
 tag="${1:-}"
@@ -36,8 +43,21 @@ if ! command -v "$paws_bin" >/dev/null 2>&1 && [[ ! -x "$paws_bin" ]]; then
     exit 2
 fi
 
+manifest="${RELEASE_MANIFEST:-}"
+if [[ -n "$manifest" ]]; then
+    if [[ ! -r "$manifest" ]] || ! jq -e '.release_id and .assets' "$manifest" >/dev/null 2>&1; then
+        echo "error: RELEASE_MANIFEST '$manifest' is not a readable release manifest" >&2
+        exit 2
+    fi
+fi
+
 fail=0
 note_failure() { echo "  FAIL  $1"; fail=1; }
+
+# The snapshot digest for an asset name, or nothing if the snapshot lacks it.
+snapshot_digest() {
+    jq -r --arg name "$1" '.assets[$name] // empty' "$manifest"
+}
 
 echo "verify-release: $tag in $repo"
 
@@ -54,6 +74,14 @@ case "${#release_ids[@]}" in
     *) note_failure "${#release_ids[@]} releases share this tag (${release_ids[*]}) - a
         create-race split the assets; see GitHubReleaseClient::converge_on_one_release" ;;
 esac
+if [[ -n "$manifest" && "${#release_ids[@]}" -eq 1 ]]; then
+    snapshot_id="$(jq -r '.release_id' "$manifest")"
+    if [[ "${release_ids[0]}" == "$snapshot_id" ]]; then
+        echo "  ok    matches the snapshot (release $snapshot_id)"
+    else
+        note_failure "release is ${release_ids[0]}, but the snapshot was taken of $snapshot_id"
+    fi
+fi
 
 # --- 2. every known target has an archive ----------------------------------
 echo
@@ -71,6 +99,14 @@ for target in "${targets[@]}"; do
         note_failure "$target has no published archive"
     fi
 done
+if [[ -n "$manifest" ]]; then
+    snapshot_names="$(jq -r '.assets | keys[]' "$manifest" | sort)"
+    if [[ "$(sort <<<"$asset_names")" == "$snapshot_names" ]]; then
+        echo "  ok    asset names match the snapshot"
+    else
+        note_failure "asset names differ from the snapshot (now: $(tr '\n' ' ' <<<"$asset_names"))"
+    fi
+fi
 
 # --- 3. each binary is the architecture its name claims --------------------
 # Derived from the triple rather than a lookup table, so a new target needs no
@@ -87,12 +123,12 @@ expected_arch() {
 }
 
 echo
-echo "[3/3] binary architectures"
+echo "[3/3] archive digests and binary architectures"
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 for target in "${targets[@]}"; do
     want="$(expected_arch "$target")"
-    if [[ -z "$want" ]]; then
+    if [[ -z "$want" && -z "$manifest" ]]; then
         echo "  skip  $target (no architecture expectation known)"
         continue
     fi
@@ -100,6 +136,25 @@ for target in "${targets[@]}"; do
         --pattern "*${target}.zip" --dir "$workdir/$target" >/dev/null 2>&1; then
         # Already reported as missing in step 2; don't double-count it.
         echo "  skip  $target (nothing to download)"
+        continue
+    fi
+    # Tie the bytes checked below to the snapshot `publish` re-checks.
+    if [[ -n "$manifest" ]]; then
+        for archive in "$workdir/$target"/*.zip; do
+            name="$(basename "$archive")"
+            snapshot="$(snapshot_digest "$name")"
+            actual="sha256:$(sha256sum "$archive" | cut -d' ' -f1)"
+            if [[ -z "$snapshot" ]]; then
+                note_failure "$name is not in the snapshot"
+            elif [[ "$actual" != "$snapshot" ]]; then
+                note_failure "$name is $actual, but the snapshot recorded $snapshot"
+            else
+                echo "  ok    $name matches the snapshot digest"
+            fi
+        done
+    fi
+    if [[ -z "$want" ]]; then
+        echo "  skip  $target (no architecture expectation known)"
         continue
     fi
     unzip -qo "$workdir/$target"/*.zip -d "$workdir/$target" 2>/dev/null

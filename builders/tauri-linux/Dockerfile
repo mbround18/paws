@@ -12,7 +12,7 @@
 # already hit and fixed once, not something every CI run should discover
 # itself.
 
-FROM rust:1-bookworm
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
 ARG NODE_MAJOR=24
 
@@ -25,9 +25,24 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
         > /etc/apt/apt.conf.d/keep-cache && \
     apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         curl ca-certificates && \
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - && \
+    install -d -m 0755 /etc/apt/keyrings && \
+    # Import the downloaded key file into a throwaway keyring and export only
+    # NodeSource's pinned fingerprint, so a key appended to the file can never
+    # reach apt's trust; then check the result holds exactly that one key.
+    export GNUPGHOME="$(mktemp -d)" && \
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --batch --quiet --import && \
+    gpg --batch --export 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 \
+        > /etc/apt/keyrings/nodesource.gpg && \
+    gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.gpg \
+        | awk -F: '$1=="pub"{n++} $1=="fpr"&&!f{f=$10} END{exit !(n==1 && f=="6F71F525282841EEDAF851B42F59B5F99B1BE0B4")}' && \
+    rm -rf "$GNUPGHOME" && unset GNUPGHOME && \
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list && \
+    apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         nodejs \
         libwebkit2gtk-4.1-dev \

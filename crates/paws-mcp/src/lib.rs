@@ -2,6 +2,8 @@
 //! `paws-cli-core`'s `run_*` functions directly, never shelling out to the
 //! `paws` binary itself.
 
+pub mod confine;
+
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -19,17 +21,20 @@ use paws_cli_core::{
 /// stdout *is* the JSON-RPC channel, so a stray `println!` from a `run_*`
 /// function would corrupt framing.
 ///
-/// Limitation: `gag::BufferRedirect` redirects at the OS file-descriptor
-/// level, which is process-wide. If two tool calls ever ran concurrently in
-/// this process they would race over the same fd 1/2 redirection; this is an
-/// accepted limitation for a single stdio MCP connection, which handles one
-/// `tools/call` at a time in practice, not a concurrency guarantee.
+/// `gag::BufferRedirect` redirects at the OS file-descriptor level, which is
+/// process-wide, and rmcp serves `tools/call` requests concurrently. A
+/// process-wide lock serializes every capture, so one call's output can never
+/// land in another call's result, or on the raw fd 1 a second redirect would
+/// have failed to take over.
 async fn capture_output<F, Fut>(f: F) -> (anyhow::Result<()>, String)
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     use std::io::Read;
+
+    static CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serialized = CAPTURE.lock().await;
 
     let stdout_gag = gag::BufferRedirect::stdout().ok();
     let stderr_gag = gag::BufferRedirect::stderr().ok();
@@ -65,16 +70,73 @@ fn tool_result(outcome: anyhow::Result<()>, captured: String) -> Result<String, 
     }
 }
 
+/// Over MCP, `--env` takes `NAME=value` literals only. A bare `NAME` would
+/// copy the host's value into the container, where any step can print it in
+/// a form (base64, reversed) Dagger's exact-value scrubbing won't catch, so a
+/// prompt-injected caller could read `GH_APP_PRIVATE_KEY` or any other host
+/// secret. The CLI keeps the passthrough: its user already has the host env.
+fn refuse_host_env(env: &[String]) -> Result<(), McpError> {
+    env.iter()
+        .find(|entry| !entry.contains('='))
+        .map_or(Ok(()), |name| {
+            Err(McpError::invalid_params(
+                format!(
+                    "--env {name:?}: over MCP, --env takes NAME=value literals only; a bare \
+                     NAME (passing the host's value through) is refused so host secrets can't \
+                     reach the container. Use the `paws` CLI for host passthrough."
+                ),
+                None,
+            ))
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct PawsMcpServer {
     tool_router: ToolRouter<Self>,
+    /// The canonical directory the server started in: every host path a
+    /// caller names must stay inside it (see [`confine`]). An error if it
+    /// could not be determined or is too broad to confine anything (see
+    /// [`confine::server_root`]), in which case path-taking calls are
+    /// refused with that message.
+    root: Result<std::path::PathBuf, String>,
 }
 
 impl PawsMcpServer {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
+            root: confine::server_root(
+                std::env::current_dir(),
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+            ),
         }
+    }
+
+    /// Refuses the call unless the server has a usable root and every
+    /// `(flag, host path)` pair stays inside it. The root is checked even
+    /// when no path is given, since an omitted `--source`/`--context`
+    /// defaults to the root itself.
+    fn confine<'a>(
+        &self,
+        paths: impl IntoIterator<Item = (&'static str, Option<&'a str>)>,
+    ) -> Result<(), McpError> {
+        let root = self
+            .root
+            .as_deref()
+            .map_err(|e| McpError::invalid_params(e.clone(), None))?;
+        for (flag, path) in paths {
+            let Some(path) = path else { continue };
+            confine::ensure_within(root, path).map_err(|e| {
+                McpError::invalid_params(
+                    format!(
+                        "{flag} {e}; over MCP, host paths must stay inside the directory \
+                         the server was started in"
+                    ),
+                    None,
+                )
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -90,12 +152,26 @@ impl PawsMcpServer {
         description = "Build and test a language target (node, rust, python, ansible, go, java, kotlin, ruby, php, dotnet, elixir, tauri, tauri-android, flatpak, esp32)."
     )]
     async fn ci(&self, Parameters(args): Parameters<CiArgs>) -> Result<String, McpError> {
+        self.confine([
+            ("--source", args.source.as_deref()),
+            (
+                "--export",
+                args.export.as_deref().and_then(confine::export_destination),
+            ),
+        ])?;
+        refuse_host_env(&args.env)?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_ci(args)).await;
         tool_result(outcome, captured)
     }
 
     #[tool(description = "Build and gate a container image (build/tag/push across registries).")]
     async fn docker(&self, Parameters(args): Parameters<DockerArgs>) -> Result<String, McpError> {
+        // Both are relative to the repo root, which `run_docker` takes to be
+        // the current directory, i.e. the server's root.
+        self.confine([
+            ("--context", args.context.as_deref()),
+            ("--dockerfile", args.dockerfile.as_deref()),
+        ])?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_docker(args)).await;
         tool_result(outcome, captured)
     }
@@ -132,6 +208,14 @@ impl PawsMcpServer {
         description = "Run arbitrary commands in a container (an image or a toolchain's image, optional apt packages, the repo filtered by .gitignore), the same way locally and in CI."
     )]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<String, McpError> {
+        self.confine([
+            ("--source", args.source.as_deref()),
+            (
+                "--export",
+                args.export.as_deref().and_then(confine::export_destination),
+            ),
+        ])?;
+        refuse_host_env(&args.env)?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_run(args)).await;
         tool_result(outcome, captured)
     }
@@ -161,6 +245,10 @@ impl PawsMcpServer {
 
     #[tool(description = "Lint (and optionally package/publish) Helm chart(s).")]
     async fn helm(&self, Parameters(args): Parameters<HelmArgs>) -> Result<String, McpError> {
+        self.confine([
+            ("--source", Some(args.source.as_str())),
+            ("--output", Some(args.output.as_str())),
+        ])?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_helm(args)).await;
         tool_result(outcome, captured)
     }
@@ -169,6 +257,7 @@ impl PawsMcpServer {
         description = "Cross-target build, package, and publish a release binary to GitHub Releases."
     )]
     async fn release(&self, Parameters(args): Parameters<ReleaseArgs>) -> Result<String, McpError> {
+        self.confine([("--source", Some(args.source.as_str()))])?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_release(args)).await;
         tool_result(outcome, captured)
     }
@@ -180,20 +269,41 @@ impl PawsMcpServer {
         &self,
         Parameters(args): Parameters<WorkflowGenerateArgs>,
     ) -> Result<String, McpError> {
+        self.confine([("--output", Some(args.output.as_str()))])?;
         let (outcome, captured) =
             capture_output(|| paws_cli_core::run_workflow_generate(args)).await;
         tool_result(outcome, captured)
     }
 
     #[tool(
-        description = "Mint a GitHub App installation access token (needs client_id/private_key or the GH_APP_CLIENT_ID/GH_APP_PRIVATE_KEY env vars) — the same auth every other paws --publish/--push path already uses automatically when those env vars are set; this tool is for getting the raw token directly."
+        description = "Credential check: confirms a GitHub App installation access token can be minted for owner/repo (needs client_id/private_key or the GH_APP_CLIENT_ID/GH_APP_PRIVATE_KEY env vars). The token itself is never returned over MCP; every paws --publish/--push path already mints and uses one automatically when those env vars are set. Use the `paws auth github-app` CLI to get the raw token."
     )]
     async fn auth_github_app(
         &self,
         Parameters(args): Parameters<GithubAppLoginArgs>,
     ) -> Result<String, McpError> {
-        let (outcome, captured) = capture_output(|| paws_cli_core::run_auth_github_app(args)).await;
-        tool_result(outcome, captured)
+        // Mints directly rather than through `run_auth_github_app`, which
+        // prints the token: the token never reaches stdout, so it can't
+        // leak into a capture or onto the JSON-RPC stream. It is dropped
+        // here unread.
+        let check = async {
+            let login = paws_cli_core::resolve_github_app_login(args).await?;
+            paws_environment::mint_github_app_installation_token_with(
+                &login.creds,
+                &login.owner,
+                &login.repo,
+                &login.permissions,
+            )
+            .await?;
+            anyhow::Ok(format!("{}/{}", login.owner, login.repo))
+        };
+        match check.await {
+            Ok(repository) => Ok(format!(
+                "auth: a GitHub App installation token can be minted for {repository} \
+                 (credential check only; the token is not returned over MCP)"
+            )),
+            Err(err) => Err(McpError::internal_error(format!("{err:#}"), None)),
+        }
     }
 
     /// Pure metadata lookup (no subprocess/dagger output to capture), so
@@ -237,21 +347,25 @@ pub async fn serve() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// Writes straight to the real fd 1, bypassing Rust's `io::stdout()`
-    /// (which `cargo test`'s own output capture intercepts *before* it
-    /// reaches the OS file descriptor — a plain `println!` here would never
-    /// reach `gag`, which redirects at the fd level). This is also a more
-    /// faithful stand-in for what `capture_output` actually has to handle in
-    /// production: a subprocess (e.g. `dagger`) writing to its inherited
-    /// stdout fd directly, not through Rust's stdout wrapper at all.
-    fn write_directly_to_fd(fd_path: &str, text: &str) {
+    /// Writes straight to the real fd 1 or 2. `print!`/`eprint!` would not
+    /// do: `cargo test` intercepts those macros before they reach the OS
+    /// file descriptor `gag` redirects. A direct `write_all` on the
+    /// `io::stdout()`/`io::stderr()` handle is not intercepted, and unlike
+    /// reopening `/dev/fd/1` it shares the descriptor's file offset, so
+    /// libtest's own progress output (written to the same redirected fd from
+    /// other threads) appends after it instead of overwriting it at offset 0.
+    /// It stands in for a subprocess (e.g. `dagger`) writing to its
+    /// inherited fd.
+    fn write_directly_to_fd(fd: u8, text: &str) {
         use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(fd_path)
-            .expect("fd path is open")
-            .write_all(text.as_bytes())
-            .expect("write to fd succeeds");
+        let result = if fd == 1 {
+            let mut out = std::io::stdout().lock();
+            out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        } else {
+            let mut err = std::io::stderr().lock();
+            err.write_all(text.as_bytes()).and_then(|()| err.flush())
+        };
+        result.expect("write to fd succeeds");
     }
 
     /// Covers both the success and mid-failure capture scenarios in one
@@ -271,8 +385,8 @@ mod tests {
     #[tokio::test]
     async fn capture_output_collects_output_on_success_and_before_a_failure() {
         let (outcome, captured) = capture_output(|| async {
-            write_directly_to_fd("/dev/fd/1", "building thing\n");
-            write_directly_to_fd("/dev/fd/2", "warning: thing is old\n");
+            write_directly_to_fd(1, "building thing\n");
+            write_directly_to_fd(2, "warning: thing is old\n");
             Ok(())
         })
         .await;
@@ -282,13 +396,39 @@ mod tests {
         assert!(captured.contains("warning: thing is old"));
 
         let (outcome, captured) = capture_output(|| async {
-            write_directly_to_fd("/dev/fd/1", "partial progress\n");
+            write_directly_to_fd(1, "partial progress\n");
             anyhow::bail!("boom")
         })
         .await;
 
         assert!(outcome.is_err());
         assert!(captured.contains("partial progress"));
+    }
+
+    #[test]
+    fn refuse_host_env_allows_literals_and_refuses_bare_names() {
+        assert!(refuse_host_env(&[]).is_ok());
+        assert!(refuse_host_env(&["CARGO_BUILD_JOBS=4".into(), "EMPTY=".into()]).is_ok());
+
+        let err = refuse_host_env(&["A=1".into(), "GH_APP_PRIVATE_KEY".into()]).unwrap_err();
+        let message = err.message.to_string();
+        assert!(message.contains("GH_APP_PRIVATE_KEY"), "{message}");
+        assert!(message.contains("NAME=value literals only"), "{message}");
+    }
+
+    #[test]
+    fn confine_refuses_every_call_when_the_root_is_too_broad() {
+        let server = PawsMcpServer {
+            tool_router: PawsMcpServer::tool_router(),
+            root: confine::server_root(Ok(std::path::PathBuf::from("/")), None),
+        };
+        // Even with no path given: an omitted --source defaults to the root.
+        let err = server.confine([("--source", None)]).unwrap_err();
+        assert!(
+            err.message.contains("from a project directory"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

@@ -45,7 +45,7 @@
 # `docker run --privileged`. That's still routed entirely through Dagger
 # (ADR-0001) — nothing here spawns `docker`/`cross` directly.
 
-FROM ubuntu:26.04
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ARG FLATPAK_RUNTIME_VERSION=25.08
 
@@ -58,6 +58,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
         > /etc/apt/apt.conf.d/keep-cache && \
     apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         flatpak flatpak-builder fuse3 xvfb ca-certificates git curl
 
