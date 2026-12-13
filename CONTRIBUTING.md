@@ -24,6 +24,15 @@ The call-site lint enforces [ADR 0001](docs/adr/0001-route-container-execution-t
 excepted). See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for crate layout and architecture, and
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's planned versus already wired.
 
+Pipelines are `dagger core` argv chains, with one exception. `paws docker --build-secret` needs
+a *named* Dagger secret, because `docker-build --secrets` mounts each one at
+`/run/secrets/<name>`. Only `setSecret(name, plaintext)` names a secret, and an `env:NAME`
+reference from the `dagger core` command line has no name. So a chain with build secrets runs as
+a dagger shell script (`dagger -c`) instead, with `$(set-secret 'ID' "$NAME")` on its
+`docker-build` stage. dagger expands `$NAME` from its own environment, so the value never enters
+an argv, and `setSecret`'s plaintext is shown as `***` in progress output. See
+`crates/paws-dagger/src/build_secret.rs`. Chains without build secrets are unchanged.
+
 ## Rust CI acceleration and cache strategy
 
 For Rust-heavy builds, the repo already uses `Swatinem/rust-cache` in CI and keeps the cache keyed

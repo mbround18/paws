@@ -657,9 +657,19 @@ pub struct DockerArgs {
     /// Docker build argument as "KEY=VALUE", repeatable. Merged over any
     /// build args a `compose.yml` service already declares, so a workflow can
     /// pass `GITHUB_SHA` and friends without a compose file.
+    ///
+    /// Build args are not secret: they land in the image history and in
+    /// Dagger's argv and cache keys. Pass credentials with `--build-secret`.
     #[arg(long = "build-arg")]
     #[serde(default)]
     pub build_args: Vec<String>,
+    /// Dockerfile build secret as "ID=env:NAME", repeatable. Mounted for
+    /// `RUN --mount=type=secret,id=ID` at `/run/secrets/ID`, from the host
+    /// variable `$NAME`, which must be set. The value never reaches the image
+    /// history, an argv or a cache key; only the name travels.
+    #[arg(long = "build-secret")]
+    #[serde(default)]
+    pub build_secrets: Vec<String>,
     /// Suppress dagger's live build/publish progress; only print output
     /// once each pipeline finishes (or on failure). Default is streamed
     /// live.

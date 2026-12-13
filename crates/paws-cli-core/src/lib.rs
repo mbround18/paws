@@ -24,8 +24,18 @@ pub mod mcp_setup;
 /// finishes, for callers that want quiet logs (e.g. a CI system that
 /// already buffers/collapses step output itself).
 async fn run_dagger_core(args: &[String], silent: bool) -> anyhow::Result<()> {
+    run_dagger_build(args, &[], silent).await
+}
+
+/// [`run_dagger_core`] for a `docker-build` chain that mounts Dockerfile
+/// build secrets; with none it is exactly that.
+async fn run_dagger_build(
+    args: &[String],
+    secrets: &[paws_dagger::BuildSecret],
+    silent: bool,
+) -> anyhow::Result<()> {
     if silent {
-        let output = paws_dagger::core(args).await?;
+        let output = paws_dagger::core_with_build_secrets(args, secrets).await?;
         print!("{output}");
         // `export` answers with the destination path and no newline, so the
         // "succeeded" line that follows would otherwise share its line.
@@ -33,9 +43,24 @@ async fn run_dagger_core(args: &[String], silent: bool) -> anyhow::Result<()> {
             println!();
         }
     } else {
-        paws_dagger::core_streaming(args).await?;
+        paws_dagger::core_streaming_with_build_secrets(args, secrets).await?;
     }
     Ok(())
+}
+
+/// The stderr warning for a `--build-arg` whose name looks like a credential
+/// (see [`paws_core::container::is_credential_name`]). Names only: the value
+/// is never part of it.
+fn credential_build_arg_warning(key: &str) -> Option<String> {
+    paws_core::container::is_credential_name(key).then(|| {
+        let id = key.to_ascii_lowercase();
+        format!(
+            "docker: warning: --build-arg {key} looks like a credential; build args land in \
+             the image history and in Dagger's argv and cache keys. Pass it with \
+             --build-secret {id}=env:{key} and read it with RUN --mount=type=secret,id={id} \
+             instead."
+        )
+    })
 }
 
 /// A flag value wins over its env-var fallback — mirrors every other
@@ -1282,6 +1307,7 @@ async fn run_docker_pipeline(
         tag_schedule,
         labels_kv,
         build_args: build_arg_flags,
+        build_secrets: build_secret_flags,
         version_prefix: _,
         no_prefix: _,
         never_push,
@@ -1336,11 +1362,18 @@ async fn run_docker_pipeline(
     for (key, value) in paws_docker::parse_key_value_pairs(&build_arg_flags, "--build-arg")
         .map_err(|err| anyhow::anyhow!(err))?
     {
+        if let Some(warning) = credential_build_arg_warning(&key) {
+            eprintln!("{warning}");
+        }
         build_args.retain(|(existing, _)| existing != &key);
         build_args.push((key, value));
     }
     let image_labels = paws_docker::parse_key_value_pairs(&labels_kv, "--label")
         .map_err(|err| anyhow::anyhow!(err))?;
+    let build_secrets = build_secret_flags
+        .iter()
+        .map(|entry| paws_dagger::BuildSecret::parse(entry))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     println!(
         "docker: resolved -> context={} dockerfile={} target={} push={}",
@@ -1465,7 +1498,7 @@ async fn run_docker_pipeline(
                         tag_address: tag,
                     },
                 );
-                run_dagger_core(&publish_args, silent)
+                run_dagger_build(&publish_args, &build_secrets, silent)
                     .await
                     .with_context(|| format!("failed to publish {tag} to {registry}"))?;
                 println!("docker: published {tag}");
@@ -1521,7 +1554,7 @@ async fn run_docker_pipeline(
             build_args: &build_args,
             labels: &image_labels,
         });
-        run_dagger_core(&build_only_args, silent).await?;
+        run_dagger_build(&build_only_args, &build_secrets, silent).await?;
         println!("docker: build succeeded");
     }
 
@@ -3265,13 +3298,41 @@ fn token_output(token: &str, in_actions: bool) -> TokenOutput {
 // serialized within this module, which is what makes it sound.
 #[allow(unsafe_code)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
     use super::*;
 
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn credential_looking_build_args_point_to_build_secret() {
+        let warning = credential_build_arg_warning("NPM_TOKEN").unwrap();
+        assert!(
+            warning.contains("--build-secret npm_token=env:NPM_TOKEN"),
+            "{warning}"
+        );
+        assert!(credential_build_arg_warning("GITHUB_SHA").is_none());
+        assert!(credential_build_arg_warning("BUILD_ARG_PROBE").is_none());
+    }
+
+    #[test]
+    fn build_secret_parses_as_a_repeatable_docker_flag() {
+        let cli = Cli::try_parse_from([
+            "paws",
+            "docker",
+            "--build-secret",
+            "a=env:A",
+            "--build-secret",
+            "b=env:B",
+        ])
+        .unwrap();
+        let Commands::Docker(args) = cli.command else {
+            panic!("not a docker command");
+        };
+        assert_eq!(args.build_secrets, ["a=env:A", "b=env:B"]);
     }
 
     #[test]
