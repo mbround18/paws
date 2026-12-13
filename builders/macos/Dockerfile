@@ -14,7 +14,7 @@
 # cross-compilation ecosystem (osxcross's own docs point at these community
 # mirrors) rather than inventing a new distribution channel.
 
-FROM debian:bookworm-slim AS osxcross-builder
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS osxcross-builder
 
 # Pin the osxcross commit for reproducibility; bump deliberately, not on trust.
 ARG OSXCROSS_COMMIT=27d21e4977c9751d01199c7a226a6faf494c3dd9
@@ -53,7 +53,7 @@ RUN --mount=type=cache,target=/root/.cache/sdk-downloads \
 
 RUN cd /opt/osxcross && UNATTENDED=1 ./build.sh
 
-FROM rust:1-bookworm
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
 ARG MACOS_SDK_VERSION=14.0
 
@@ -72,6 +72,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
         > /etc/apt/apt.conf.d/keep-cache && \
     apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang
 
 RUN rustup target add x86_64-apple-darwin aarch64-apple-darwin

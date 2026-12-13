@@ -4,21 +4,27 @@
 # "official" Helm runtime image exists to just pull (unlike `rust:1-bookworm`
 # or `astral/uv:*` for the rust/python toolchains) — `alpine/helm` on Docker
 # Hub is a third party's own versioning scheme, not Helm's — so this installs
-# Helm's real upstream binary via its own official install script
-# (https://helm.sh/docs/intro/install/#from-script), pinned to a specific
-# released version via HELM_VERSION rather than trusting whatever "latest"
-# resolves to on a given day. Built through Dagger, not `docker build`
+# Helm's real upstream release tarball from get.helm.sh, pinned to a specific
+# released version via HELM_VERSION and checked against the `.sha256sum`
+# published beside it. Not the get-helm-3 script: fetching that from helm's
+# `main` branch ran whatever was on main at build time (security review S-10). Built through Dagger, not `docker build`
 # directly — see builders/README.md.
 
-FROM alpine:3.25
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
-ARG HELM_VERSION=v3.16.4
+# Bumped by renovate.json's helm customManager, together with compose.yml's default.
+ARG HELM_VERSION=v3.22.2
+ARG TARGETARCH
 
-RUN apk add --no-cache bash curl ca-certificates git openssl && \
-    curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 -o /tmp/get-helm-3.sh && \
-    chmod +x /tmp/get-helm-3.sh && \
-    /tmp/get-helm-3.sh --version "${HELM_VERSION}" && \
-    rm /tmp/get-helm-3.sh && \
+RUN apk upgrade --no-cache && \
+    apk add --no-cache bash curl ca-certificates git openssl && \
+    tarball="helm-${HELM_VERSION}-linux-${TARGETARCH:-amd64}.tar.gz" && \
+    cd /tmp && \
+    curl -fsSLO "https://get.helm.sh/${tarball}" && \
+    curl -fsSLO "https://get.helm.sh/${tarball}.sha256sum" && \
+    sha256sum -c "${tarball}.sha256sum" && \
+    tar -xzf "${tarball}" --strip-components=1 -C /usr/local/bin "linux-${TARGETARCH:-amd64}/helm" && \
+    rm -f "${tarball}" "${tarball}.sha256sum" && \
     helm version
 
 WORKDIR /src
