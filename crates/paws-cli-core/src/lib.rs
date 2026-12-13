@@ -2837,6 +2837,7 @@ pub fn render_llms_txt() -> String {
              CI/CD, separate from the CLI subcommands above — `paws workflow generate` scaffolds \
              a starter workflow using these automatically.\n\n",
         );
+        out.push_str(PAWS_UP_PINNING_NOTE);
         for action in &actions {
             let _ = write!(out, "### {}\n\n", action.id);
             if !action.description.is_empty() {
@@ -2886,6 +2887,15 @@ pub fn render_llms_txt() -> String {
 
     out
 }
+
+/// The llms.txt note on pinning `paws-up`: pinning the action does not pin
+/// the binary, so release pipelines must pin `version` as well.
+const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
+     action code follows `main`, and the binary follows the newest release, \
+     prereleases included. Pinning the action to a commit SHA does *not* pin the \
+     binary — `version` still defaults to `latest`. In any job that holds publish \
+     credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+     and `with: version: <tag>`.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
