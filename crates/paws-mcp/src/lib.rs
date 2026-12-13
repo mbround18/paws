@@ -3,6 +3,9 @@
 //! `paws` binary itself.
 
 pub mod confine;
+pub mod publish;
+
+use publish::{PublishMode, PublishPolicy, ToolClass};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -13,7 +16,7 @@ use rmcp::{
 
 use paws_cli_core::{
     AssignArgs, AuditArgs, CacheArgs, CiArgs, DockerArgs, DocsArgs, GithubAppLoginArgs, HelmArgs,
-    InitArgs, ProvisionArgs, ReleaseArgs, RunArgs, SemverArgs, WorkflowGenerateArgs,
+    InitArgs, McpServeArgs, ProvisionArgs, ReleaseArgs, RunArgs, SemverArgs, WorkflowGenerateArgs,
 };
 
 /// Runs `f`, capturing anything it prints to stdout/stderr instead of
@@ -90,6 +93,34 @@ fn refuse_host_env(env: &[String]) -> Result<(), McpError> {
         })
 }
 
+/// Refuses a call that asks to publish while the server runs with
+/// `--no-publish`.
+fn refuse_publishing(what: &str) -> McpError {
+    McpError::invalid_params(
+        format!(
+            "{what} is refused: this MCP server runs with --no-publish and never publishes, \
+             pushes or mutates anything. Use the `paws` CLI, or restart the server with \
+             --allow-publish."
+        ),
+        None,
+    )
+}
+
+/// Appends `notes` (one per line) to a tool's response, success or error.
+fn with_notes(result: Result<String, McpError>, notes: &[String]) -> Result<String, McpError> {
+    if notes.is_empty() {
+        return result;
+    }
+    let notes = notes.join("\n");
+    match result {
+        Ok(text) => Ok(format!("{text}\n\n{notes}")),
+        Err(mut err) => {
+            err.message = format!("{}\n\n{notes}", err.message).into();
+            Err(err)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PawsMcpServer {
     tool_router: ToolRouter<Self>,
@@ -99,9 +130,13 @@ pub struct PawsMcpServer {
     /// [`confine::server_root`]), in which case path-taking calls are
     /// refused with that message.
     root: Result<std::path::PathBuf, String>,
+    /// Whether publishing tools may publish (see [`publish`]).
+    policy: PublishPolicy,
 }
 
 impl PawsMcpServer {
+    /// A server with no publish mode chosen: today's behaviour, with a note
+    /// on every publishing tool's response.
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
@@ -109,7 +144,68 @@ impl PawsMcpServer {
                 std::env::current_dir(),
                 std::env::var_os("HOME").map(std::path::PathBuf::from),
             ),
+            policy: PublishPolicy::unset(),
         }
+    }
+
+    /// A server for `mode`, pinning `--allow-publish` to
+    /// $`GITHUB_REPOSITORY` or the root's `origin` remote.
+    #[must_use]
+    pub fn with_publish_mode(self, mode: PublishMode) -> Self {
+        let policy = PublishPolicy::for_mode(mode, self.root.as_deref().ok());
+        self.with_publish_policy(policy)
+    }
+
+    /// A server with an explicit policy (tests pin a known repository).
+    #[must_use]
+    pub fn with_publish_policy(mut self, policy: PublishPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    fn deny(&self) -> bool {
+        self.policy.mode == PublishMode::Deny
+    }
+
+    /// Under `--allow-publish`, keeps `repository` to the pinned one.
+    fn pin(&self, repository: &mut Option<String>) -> Result<(), McpError> {
+        self.policy
+            .pin_repository(repository)
+            .map_err(|e| McpError::invalid_params(e, None))
+    }
+
+    /// The notes for `tool`'s response: what `--no-publish` forced, or the
+    /// default-mode warning on a publishing tool.
+    fn notes(&self, tool: &str, forced: Option<&str>) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(forced) = forced {
+            notes.push(format!("note: --no-publish: {forced}"));
+        }
+        if self.policy.mode == PublishMode::Unset
+            && publish::class_of(tool) == Some(ToolClass::Publishes)
+        {
+            notes.push(publish::DEFAULT_MODE_NOTE.to_string());
+        }
+        notes
+    }
+
+    /// Under `--no-publish`, drops `--push`. Separate from the tool so a
+    /// test can check it without the CI context and network `run_semver`
+    /// needs.
+    fn force_semver(&self, args: &mut SemverArgs) -> Option<&'static str> {
+        (self.deny() && args.push).then(|| {
+            args.push = false;
+            "semver --push dropped; the version is computed, no tag or release is created"
+        })
+    }
+
+    #[cfg(test)]
+    fn tool_names(&self) -> Vec<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
     }
 
     /// Refuses the call unless the server has a usable root and every
@@ -152,6 +248,9 @@ impl PawsMcpServer {
         description = "Build and test a language target (node, rust, python, ansible, go, java, kotlin, ruby, php, dotnet, elixir, tauri, tauri-android, flatpak, esp32)."
     )]
     async fn ci(&self, Parameters(args): Parameters<CiArgs>) -> Result<String, McpError> {
+        if self.deny() && args.publish_artifacts {
+            return Err(refuse_publishing("ci --publish-artifacts"));
+        }
         self.confine([
             ("--source", args.source.as_deref()),
             (
@@ -161,27 +260,44 @@ impl PawsMcpServer {
         ])?;
         refuse_host_env(&args.env)?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_ci(args)).await;
-        tool_result(outcome, captured)
+        with_notes(tool_result(outcome, captured), &self.notes("ci", None))
     }
 
     #[tool(description = "Build and gate a container image (build/tag/push across registries).")]
-    async fn docker(&self, Parameters(args): Parameters<DockerArgs>) -> Result<String, McpError> {
+    async fn docker(
+        &self,
+        Parameters(mut args): Parameters<DockerArgs>,
+    ) -> Result<String, McpError> {
         // Both are relative to the repo root, which `run_docker` takes to be
         // the current directory, i.e. the server's root.
         self.confine([
             ("--context", args.context.as_deref()),
             ("--dockerfile", args.dockerfile.as_deref()),
         ])?;
+        let forced = self.deny().then(|| {
+            args.never_push = true;
+            "docker builds only; nothing is pushed"
+        });
         let (outcome, captured) = capture_output(|| paws_cli_core::run_docker(args)).await;
-        tool_result(outcome, captured)
+        with_notes(
+            tool_result(outcome, captured),
+            &self.notes("docker", forced),
+        )
     }
 
     #[tool(
         description = "Compute the next semantic version from PR labels or an explicit increment."
     )]
-    async fn semver(&self, Parameters(args): Parameters<SemverArgs>) -> Result<String, McpError> {
+    async fn semver(
+        &self,
+        Parameters(mut args): Parameters<SemverArgs>,
+    ) -> Result<String, McpError> {
+        let forced = self.force_semver(&mut args);
         let (outcome, captured) = capture_output(|| paws_cli_core::run_semver(args)).await;
-        tool_result(outcome, captured)
+        with_notes(
+            tool_result(outcome, captured),
+            &self.notes("semver", forced),
+        )
     }
 
     #[tool(description = "Install the `dagger` CLI (most other tools need it on PATH).")]
@@ -223,15 +339,30 @@ impl PawsMcpServer {
     #[tool(
         description = "Assign a GitHub issue or pull request to its CODEOWNERS (PRs by changed files, issues by the catch-all rule)."
     )]
-    async fn assign(&self, Parameters(args): Parameters<AssignArgs>) -> Result<String, McpError> {
+    async fn assign(
+        &self,
+        Parameters(mut args): Parameters<AssignArgs>,
+    ) -> Result<String, McpError> {
+        self.pin(&mut args.repository)?;
+        let forced = (self.deny() && !args.dry_run).then(|| {
+            args.dry_run = true;
+            "assign ran as --dry-run; nobody was assigned"
+        });
         let (outcome, captured) = capture_output(|| paws_cli_core::run_assign(args)).await;
-        tool_result(outcome, captured)
+        with_notes(
+            tool_result(outcome, captured),
+            &self.notes("assign", forced),
+        )
     }
 
     #[tool(description = "Publish generated docs (e.g. rustdoc) to GitHub Pages.")]
-    async fn docs(&self, Parameters(args): Parameters<DocsArgs>) -> Result<String, McpError> {
+    async fn docs(&self, Parameters(mut args): Parameters<DocsArgs>) -> Result<String, McpError> {
+        if self.deny() && !args.provider.is_empty() {
+            return Err(refuse_publishing("docs --provider"));
+        }
+        self.pin(&mut args.repository)?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_docs(args)).await;
-        tool_result(outcome, captured)
+        with_notes(tool_result(outcome, captured), &self.notes("docs", None))
     }
 
     #[tool(description = "Provision toolchains concurrently (rust, node, python, ...).")]
@@ -244,22 +375,40 @@ impl PawsMcpServer {
     }
 
     #[tool(description = "Lint (and optionally package/publish) Helm chart(s).")]
-    async fn helm(&self, Parameters(args): Parameters<HelmArgs>) -> Result<String, McpError> {
+    async fn helm(&self, Parameters(mut args): Parameters<HelmArgs>) -> Result<String, McpError> {
+        if self.deny() && args.publish {
+            return Err(refuse_publishing("helm --publish"));
+        }
+        self.pin(&mut args.repository)?;
         self.confine([
             ("--source", Some(args.source.as_str())),
             ("--output", Some(args.output.as_str())),
         ])?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_helm(args)).await;
-        tool_result(outcome, captured)
+        with_notes(tool_result(outcome, captured), &self.notes("helm", None))
     }
 
     #[tool(
         description = "Cross-target build, package, and publish a release binary to GitHub Releases."
     )]
-    async fn release(&self, Parameters(args): Parameters<ReleaseArgs>) -> Result<String, McpError> {
+    async fn release(
+        &self,
+        Parameters(mut args): Parameters<ReleaseArgs>,
+    ) -> Result<String, McpError> {
+        self.pin(&mut args.repository)?;
         self.confine([("--source", Some(args.source.as_str()))])?;
+        // The draft/publish/manifest subcommands are never deserialized over
+        // MCP, so `command` is always `None` here.
+        let forced = self.deny().then(|| {
+            args.no_upload = true;
+            args.draft = false;
+            "release builds and packages only; nothing is uploaded"
+        });
         let (outcome, captured) = capture_output(|| paws_cli_core::run_release(args)).await;
-        tool_result(outcome, captured)
+        with_notes(
+            tool_result(outcome, captured),
+            &self.notes("release", forced),
+        )
     }
 
     #[tool(
@@ -335,9 +484,28 @@ impl ServerHandler for PawsMcpServer {
     }
 }
 
-/// Runs the MCP server over stdio until the client disconnects.
-pub async fn serve() -> anyhow::Result<()> {
-    let server = PawsMcpServer::new();
+/// Runs the MCP server over stdio until the client disconnects. The
+/// publish mode comes from `--allow-publish`/`--no-publish`, else
+/// $`PAWS_MCP_PUBLISH`. Warnings go to stderr: stdout is the JSON-RPC
+/// channel.
+pub async fn serve(args: &McpServeArgs) -> anyhow::Result<()> {
+    let env = std::env::var(publish::ENV_VAR).ok();
+    let mode = PublishMode::resolve(args.allow_publish, args.no_publish, env.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let server = PawsMcpServer::new().with_publish_mode(mode);
+    match mode {
+        PublishMode::Unset => eprintln!("paws mcp serve: {}", publish::DEFAULT_MODE_NOTE),
+        PublishMode::Allow => match &server.policy.pinned_repository {
+            Some(repository) => {
+                eprintln!("paws mcp serve: --allow-publish, pinned to {repository}");
+            }
+            None => eprintln!(
+                "paws mcp serve: --allow-publish, but neither $GITHUB_REPOSITORY nor an origin \
+                 remote names a repository; calls that name one are refused"
+            ),
+        },
+        PublishMode::Deny => {}
+    }
     let running = server.serve(rmcp::transport::io::stdio()).await?;
     running.waiting().await?;
     Ok(())
@@ -417,10 +585,35 @@ mod tests {
     }
 
     #[test]
+    fn no_publish_drops_semver_push_and_other_modes_keep_it() {
+        let args = || -> SemverArgs {
+            serde_json::from_value(serde_json::json!({"push": true})).expect("valid args")
+        };
+        let deny = PawsMcpServer::new().with_publish_policy(PublishPolicy {
+            mode: PublishMode::Deny,
+            pinned_repository: None,
+        });
+        let mut denied = args();
+        assert!(deny.force_semver(&mut denied).is_some());
+        assert!(!denied.push);
+
+        for mode in [PublishMode::Unset, PublishMode::Allow] {
+            let server = PawsMcpServer::new().with_publish_policy(PublishPolicy {
+                mode,
+                pinned_repository: None,
+            });
+            let mut kept = args();
+            assert!(server.force_semver(&mut kept).is_none());
+            assert!(kept.push, "{mode:?}");
+        }
+    }
+
+    #[test]
     fn confine_refuses_every_call_when_the_root_is_too_broad() {
         let server = PawsMcpServer {
             tool_router: PawsMcpServer::tool_router(),
             root: confine::server_root(Ok(std::path::PathBuf::from("/")), None),
+            policy: PublishPolicy::unset(),
         };
         // Even with no path given: an omitted --source defaults to the root.
         let err = server.confine([("--source", None)]).unwrap_err();

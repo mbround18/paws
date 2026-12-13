@@ -355,9 +355,10 @@ dagger = "0.18.10"    # what `paws init` installs
 semgrep = "1.99.0"    # scanner images `paws audit` runs
 ```
 
-Pinning `dagger` matters more than it looks: unpinned, `paws init` installs
-whatever the install script currently serves, so two runs weeks apart can leave
-different engines behind.
+Unpinned, `paws init` installs the dagger release this paws version was tested
+with. Either way it checks the download against that release's `checksums.txt`
+and refuses to install on a mismatch. Pin `dagger` here to keep the engine fixed
+across paws upgrades.
 
 `paws docker` and `paws helm` are stack-agnostic —
 they work from a `Dockerfile`/`docker-compose.yml` or a `charts/*/Chart.yaml` layout respectively,

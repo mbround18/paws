@@ -673,6 +673,14 @@ for `index.yaml`). CI regenerates and publishes it automatically on every push t
 (`.github/workflows/ci.yaml`'s `llms` job) — a PR merge is itself a push event, so this covers both
 without a separate trigger.
 
+Publishing over MCP is a startup choice (`docs/guides/mcp-publishing.md`): `paws mcp serve
+--no-publish` (or `PAWS_MCP_PUBLISH=deny`) never publishes, pushes or mutates anything;
+`--allow-publish` (or `PAWS_MCP_PUBLISH=allow`) publishes only to `$GITHUB_REPOSITORY` or the
+cwd's `origin` remote. With neither, the server publishes as before and warns that a future major
+release will default to `--no-publish`. `paws mcp setup --no-publish` writes the flag into the
+client config. Every tool is classified in `crates/paws-mcp/src/publish.rs`, and a test fails if a
+new tool isn't.
+
 `llms.txt` also documents paws's GitHub Actions (today just `actions/paws-up`) in a `## GitHub
 Actions` section, and the `actions` MCP tool returns the same metadata as JSON — so an agent
 working inside a _consumer_ repo (not paws's own checkout) can discover `paws-up`'s inputs/outputs

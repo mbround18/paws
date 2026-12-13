@@ -1284,6 +1284,7 @@ async fn run_docker_pipeline(
         build_args: build_arg_flags,
         version_prefix: _,
         no_prefix: _,
+        never_push,
     } = args.clone();
 
     // Which of `--image`/`--target`'s pairings this call builds.
@@ -1296,7 +1297,7 @@ async fn run_docker_pipeline(
     let event_name = std::env::var("GITHUB_EVENT_NAME").unwrap_or_default();
     let workspace = std::env::current_dir()?;
 
-    let facts = resolve_docker_facts(
+    let mut facts = resolve_docker_facts(
         &DockerFactsInput {
             image: image.clone(),
             version,
@@ -1323,6 +1324,11 @@ async fn run_docker_pipeline(
             pr_labels: labels.clone(),
         },
     );
+
+    if never_push && facts.push {
+        println!("docker: pushing is disabled for this run; building only");
+        facts.push = false;
+    }
 
     // --build-arg wins over a compose service's own value for the same key, so a
     // workflow can override what the file declares.
@@ -1898,10 +1904,14 @@ pub async fn run_init(_args: InitArgs) -> anyhow::Result<()> {
         .context("failed to install the dagger CLI")?;
     match pinned {
         Some(version) => println!(
-            "dagger CLI {version} installed to {} (pinned by paws.toml)",
+            "dagger CLI {version} installed to {} (pinned by paws.toml, checksum verified)",
             install_dir.display()
         ),
-        None => println!("dagger CLI installed to {}", install_dir.display()),
+        None => println!(
+            "dagger CLI {} installed to {} (checksum verified)",
+            paws_dagger::DEFAULT_DAGGER_VERSION,
+            install_dir.display()
+        ),
     }
 
     // Prepend to this process's own PATH so the sanity check below
