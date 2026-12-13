@@ -1601,6 +1601,7 @@ dependencies = [
  "anyhow",
  "gag",
  "paws-cli-core",
+ "paws-environment",
  "rmcp",
  "schemars",
  "serde",

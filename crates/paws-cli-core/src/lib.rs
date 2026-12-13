@@ -406,6 +406,7 @@ fn check_ci_flag_scopes(
     toolchain: Option<Toolchain>,
     targets: &[String],
     coverage: bool,
+    no_sccache: bool,
     publish_artifacts: bool,
     cargo: &paws_rust::CargoOptions,
     container_flags: &ContainerFlags,
@@ -415,6 +416,9 @@ fn check_ci_flag_scopes(
     }
     if coverage && toolchain != Some(Toolchain::Rust) {
         anyhow::bail!("--coverage is only valid with --toolchain rust");
+    }
+    if no_sccache && toolchain != Some(Toolchain::Rust) {
+        anyhow::bail!("--no-sccache is only valid with --toolchain rust");
     }
     if publish_artifacts && toolchain != Some(Toolchain::Esp32) {
         anyhow::bail!("--publish-artifacts is only valid with --toolchain esp32");
@@ -437,6 +441,9 @@ fn check_ci_flag_scopes(
     Ok(())
 }
 
+// One flat dispatch over every `paws ci` flag; splitting it would only move
+// the destructuring somewhere else.
+#[allow(clippy::too_many_lines)]
 async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
     let CiArgs {
         source,
@@ -456,6 +463,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         cache,
         exclude,
         export,
+        no_sccache,
     } = args;
 
     let cargo = paws_rust::CargoOptions {
@@ -475,6 +483,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         toolchain,
         &targets,
         coverage,
+        no_sccache,
         publish_artifacts,
         &cargo,
         &container_flags,
@@ -535,6 +544,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
                 &source_dir,
                 silent,
                 coverage,
+                no_sccache,
                 image.as_deref(),
                 &cargo,
                 container_flags,
@@ -712,6 +722,7 @@ async fn ci_rust(
     source_dir: &std::path::Path,
     silent: bool,
     coverage: bool,
+    no_sccache: bool,
     image: Option<&str>,
     cargo: &paws_rust::CargoOptions,
     container_flags: ContainerFlags,
@@ -743,6 +754,19 @@ async fn ci_rust(
     if let Some(export) = &container.export {
         println!("ci: exporting {} to {}", export.path, export.destination);
     }
+    // Runtime-driven: the host environment decides, `--no-sccache` vetoes.
+    // `paws release` never goes through here, so release binaries are never
+    // built from cached objects.
+    let sccache = match paws_rust::Sccache::from_env(no_sccache) {
+        Ok(sccache) => {
+            println!("ci: sccache on (S3 bucket from SCCACHE_BUCKET)");
+            Some(sccache)
+        }
+        Err(disabled) => {
+            println!("ci: sccache {disabled}");
+            None
+        }
+    };
     let args = paws_rust::dagger_pipeline_args(
         &dir.to_string_lossy(),
         is_wasm,
@@ -750,6 +774,7 @@ async fn ci_rust(
         image.unwrap_or(paws_rust::BASE_IMAGE),
         cargo,
         &container,
+        sccache.as_ref(),
     )?;
     run_dagger_core(&args, silent).await?;
     println!("ci: rust build/test succeeded");
@@ -3056,12 +3081,34 @@ pub async fn run_llms_generate(args: GenerateArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Mints a GitHub App installation token and prints *only* the token to
-/// stdout — see [`AuthCommand::GithubApp`]'s doc comment for why (shell
-/// capture via `$(paws auth github-app)`). Diagnostics go to stderr, the
-/// same stdout/stderr split `run_semver` already uses for its version
-/// output.
-pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()> {
+/// What `paws auth github-app` mints a token with: the App's credentials and
+/// the `owner/repo` it is installed on, resolved from the flags with the
+/// `GH_APP_*`/`GITHUB_REPOSITORY` env vars as fallbacks.
+pub struct GithubAppLogin {
+    pub creds: paws_environment::GitHubAppCredentials,
+    pub owner: String,
+    pub repo: String,
+    /// What the token may do: the App's own permissions unless
+    /// `--permission` narrowed them.
+    pub permissions: paws_environment::TokenPermissions,
+}
+
+// By hand, not derived: the credentials hold the App's private key, which
+// must never reach a log or an error message.
+impl std::fmt::Debug for GithubAppLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubAppLogin")
+            .field("owner", &self.owner)
+            .field("repo", &self.repo)
+            .field("permissions", &self.permissions)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolves [`GithubAppLogin`] from `args`, reading the private key file if
+/// one is named. Mints nothing, so callers that must not see the token (the
+/// MCP server's credential check) can mint it themselves and drop it.
+pub async fn resolve_github_app_login(args: GithubAppLoginArgs) -> anyhow::Result<GithubAppLogin> {
     let GithubAppLoginArgs {
         client_id,
         private_key,
@@ -3098,11 +3145,10 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--repository must be \"owner/repo\", got {repository}"))?;
 
-    let creds = paws_environment::GitHubAppCredentials {
-        client_id,
-        private_key_pem,
-    };
-    let token_permissions = if permissions.is_empty() {
+    // `--permission` entries are parsed here, before anything is minted, so a
+    // malformed one fails fast. None means the App's own permission set,
+    // still limited to this one repository.
+    let permissions = if permissions.is_empty() {
         paws_environment::TokenPermissions::AppDefault
     } else {
         paws_environment::TokenPermissions::Custom(
@@ -3112,11 +3158,35 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
                 .collect::<anyhow::Result<_>>()?,
         )
     };
-    let token = paws_environment::mint_github_app_installation_token_with(
-        &creds,
+
+    Ok(GithubAppLogin {
+        creds: paws_environment::GitHubAppCredentials {
+            client_id,
+            private_key_pem,
+        },
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        permissions,
+    })
+}
+
+/// Mints a GitHub App installation token and prints *only* the token to
+/// stdout — see [`AuthCommand::GithubApp`]'s doc comment for why (shell
+/// capture via `$(paws auth github-app)`). Diagnostics go to stderr, the
+/// same stdout/stderr split `run_semver` already uses for its version
+/// output.
+pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()> {
+    let GithubAppLogin {
+        creds,
         owner,
         repo,
-        &token_permissions,
+        permissions,
+    } = resolve_github_app_login(args).await?;
+    let token = paws_environment::mint_github_app_installation_token_with(
+        &creds,
+        &owner,
+        &repo,
+        &permissions,
     )
     .await?;
 
@@ -3199,6 +3269,7 @@ mod tests {
             cache: vec![],
             exclude: vec![],
             export: None,
+            no_sccache: false,
         }
     }
 

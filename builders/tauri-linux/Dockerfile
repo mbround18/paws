@@ -29,11 +29,18 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         curl ca-certificates && \
     install -d -m 0755 /etc/apt/keyrings && \
+    # Import the downloaded key file into a throwaway keyring and export only
+    # NodeSource's pinned fingerprint, so a key appended to the file can never
+    # reach apt's trust; then check the result holds exactly that one key.
+    export GNUPGHOME="$(mktemp -d)" && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-        -o /etc/apt/keyrings/nodesource.asc && \
-    gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.asc \
-        | grep -q '^fpr:*6F71F525282841EEDAF851B42F59B5F99B1BE0B4:' && \
-    echo "deb [signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        | gpg --batch --quiet --import && \
+    gpg --batch --export 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 \
+        > /etc/apt/keyrings/nodesource.gpg && \
+    gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.gpg \
+        | awk -F: '$1=="pub"{n++} $1=="fpr"&&!f{f=$10} END{exit !(n==1 && f=="6F71F525282841EEDAF851B42F59B5F99B1BE0B4")}' && \
+    rm -rf "$GNUPGHOME" && unset GNUPGHOME && \
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
         > /etc/apt/sources.list.d/nodesource.list && \
     apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
