@@ -22,6 +22,28 @@ included. **Pinning the action to a commit SHA does not pin the binary**: `versi
 `latest`. In any job that holds publish credentials, pin both the action (`@<commit-sha> # <tag>`)
 and `version: <tag>`.
 
+### Verifying the binary
+
+Set `verify: "true"` to check the downloaded archive's build-provenance attestation before it is
+unzipped:
+
+```yaml
+- uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>
+  with:
+    version: <tag>
+    verify: "true"
+```
+
+This runs `gh attestation verify <zip> --repo mbround18/paws --signer-workflow
+mbround18/paws/.github/workflows/release.yaml`, using `github-token`. The release workflow attests
+every archive before it publishes the release. If the check fails, the step fails and nothing is
+installed.
+
+Releases from before attestations were added have none, so they fail this check. With
+`verify: "true"`, `version: latest` does not fall back to an older release when the check fails:
+it stops with an error. Pin `version` to an attested release. `verify` defaults to `"false"` for
+now, and is ignored with `git-ref`.
+
 ## Inputs
 
 | Input | Default | Description |
@@ -30,6 +52,7 @@ and `version: <tag>`.
 | `git-ref` | `""` | Build `paws` from source at this branch, tag or commit of `mbround18/paws` (`cargo install --locked --git`) instead of downloading a release — for trying an unreleased change. Takes precedence over `version`; needs `cargo` on the runner and takes a few minutes. |
 | `github-token` | `${{ github.token }}` | Used for the release-list/download API calls, to avoid low anonymous rate limits. |
 | `install-dagger` | `true` | Also run `paws init` to install the `dagger` CLI. Set to `"false"` to skip if the runner already has it. |
+| `verify` | `false` | Set to `"true"` to check the archive's build-provenance attestation (`gh attestation verify`) before unzipping it. Fails closed on releases without one; see [Verifying the binary](#verifying-the-binary). |
 
 ## Outputs
 

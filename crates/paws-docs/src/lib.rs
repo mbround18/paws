@@ -82,6 +82,34 @@ pub fn not_implemented_error(target: PublishTarget) -> anyhow::Error {
     )
 }
 
+/// The branch `--provider github-pages` publishes to when `--branch` isn't
+/// given. It is the repository's usual default branch, so publishing
+/// commits `target/doc` onto it; a future major release changes this to
+/// [`FUTURE_DEFAULT_PAGES_BRANCH`] (docs/security/2026-12-review.md, S-9).
+pub const DEFAULT_PAGES_BRANCH: &str = "main";
+
+/// What [`DEFAULT_PAGES_BRANCH`] becomes in a future major release — the
+/// same branch `paws helm` already publishes to.
+pub const FUTURE_DEFAULT_PAGES_BRANCH: &str = "gh-pages";
+
+/// The deprecation notice printed when `--provider github-pages` runs
+/// without an explicit `--branch`. Under GitHub Actions (`in_actions`) it
+/// is a `::warning::` workflow command, so it shows up as an annotation on
+/// the run.
+pub fn implicit_pages_branch_warning(in_actions: bool) -> String {
+    let message = format!(
+        "paws docs: --branch not given, publishing to {DEFAULT_PAGES_BRANCH:?}; the default \
+         will become {FUTURE_DEFAULT_PAGES_BRANCH:?} in a future major release — pass \
+         --branch explicitly (e.g. --branch {FUTURE_DEFAULT_PAGES_BRANCH}) to keep your \
+         current behaviour or opt in now"
+    );
+    if in_actions {
+        format!("::warning::{message}")
+    } else {
+        format!("warning: {message}")
+    }
+}
+
 /// Which GitHub Pages publish mechanism a `github-pages` publish attempt
 /// uses — resolved once per attempt from the repo's live Pages
 /// configuration ([`GitHubReleaseClient::get_pages_config`]), never
@@ -122,6 +150,14 @@ fn missing_actions_runtime_env_vars() -> Vec<&'static str> {
 /// path for deterministic ordering (stable across runs, so a re-publish of
 /// unchanged content produces the exact same manifest digest — see
 /// [`manifest_digest`]).
+///
+/// Symlinks — to files or to directories — are never followed: each one is
+/// skipped and named on stderr (its path only, never its target or
+/// contents). `target/doc` is written by `cargo doc`, which runs build
+/// scripts, so a `build.rs` could otherwise symlink a host file such as
+/// `~/.ssh/id_ed25519` into the tree and have it published. As a second
+/// guard, every collected file must resolve under the canonicalized `root`;
+/// one that doesn't fails the whole collection rather than being published.
 fn collect_tree_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
         for entry in std::fs::read_dir(dir)
@@ -129,22 +165,43 @@ fn collect_tree_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
         {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
-                walk(&path, root, out)?;
-            } else {
-                let relative = path
-                    .strip_prefix(root)
-                    .with_context(|| format!("{} is not under {}", path.display(), root.display()))?
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
-                out.push((relative, path));
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("{} is not under {}", path.display(), root.display()))?
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            // `DirEntry::file_type` doesn't traverse symlinks, unlike
+            // `Path::is_dir`/`metadata`.
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("failed to stat {}", path.display()))?;
+            if file_type.is_symlink() {
+                eprintln!("docs: skipping symlink {relative} (symlinks are never published)");
+                continue;
             }
+            if file_type.is_dir() {
+                walk(&path, root, out)?;
+                continue;
+            }
+            let resolved = path
+                .canonicalize()
+                .with_context(|| format!("failed to resolve {}", path.display()))?;
+            if !resolved.starts_with(root) {
+                anyhow::bail!(
+                    "refusing to publish {relative}: it resolves outside the docs directory {}",
+                    root.display()
+                );
+            }
+            out.push((relative, resolved));
         }
         Ok(())
     }
 
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve docs directory {}", root.display()))?;
     let mut files = Vec::new();
-    walk(root, root, &mut files)?;
+    walk(&root, &root, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
@@ -325,6 +382,70 @@ mod tests {
         assert_eq!(paths, vec!["b.html", "sub/a.html"]);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_tree_files_skips_symlinks_to_files_and_directories_outside_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("paws-docs-symlink-test-{}", std::process::id()));
+        let docs = base.join("doc");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(docs.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(docs.join("index.html"), "index").unwrap();
+        std::fs::write(docs.join("sub/page.html"), "page").unwrap();
+        std::fs::write(outside.join("secret"), "do not publish").unwrap();
+        symlink(outside.join("secret"), docs.join("leak.txt")).unwrap();
+        symlink(outside.join("secret"), docs.join("sub/leak.txt")).unwrap();
+        symlink(&outside, docs.join("outside-dir")).unwrap();
+
+        let files = collect_tree_files(&docs).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["index.html", "sub/page.html"]);
+        let root = docs.canonicalize().unwrap();
+        assert!(files.iter().all(|(_, abs)| abs.starts_with(&root)));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_tree_files_follows_a_symlinked_root_itself() {
+        // The root is resolved once up front, so a `target/doc` that is
+        // itself a symlink (e.g. a shared target dir) still publishes —
+        // only links *inside* the tree are skipped.
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("paws-docs-symlink-root-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("index.html"), "index").unwrap();
+        symlink(&real, base.join("link")).unwrap();
+
+        let files = collect_tree_files(&base.join("link")).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["index.html"]);
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn implicit_pages_branch_warning_names_both_branches_and_uses_actions_syntax_in_ci() {
+        let local = implicit_pages_branch_warning(false);
+        assert!(local.starts_with("warning: "), "{local}");
+        assert!(local.contains("\"main\""), "{local}");
+        assert!(local.contains("\"gh-pages\""), "{local}");
+        assert!(local.contains("--branch"), "{local}");
+        let ci = implicit_pages_branch_warning(true);
+        assert!(ci.starts_with("::warning::"), "{ci}");
+        assert!(
+            !ci.contains('\n'),
+            "a workflow command must be one line: {ci}"
+        );
     }
 
     /// Serves one canned JSON response per entry in `responses`, in order,
