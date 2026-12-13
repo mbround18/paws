@@ -2377,6 +2377,7 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         prerelease,
         repository,
         draft,
+        upload,
         no_upload,
         skip_smoke_test,
     } = args;
@@ -2409,16 +2410,18 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         binary_name.len()
     );
 
-    let tag = tag.or_else(|| std::env::var("GITHUB_REF_NAME").ok());
-    let raw_tag = tag
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))?;
+    let tag = release_tag(tag)?;
+    let upload_mode = paws_release::UploadMode::from_flags(upload, no_upload);
+    if upload_mode == paws_release::UploadMode::ImplicitUpload {
+        let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+        eprint!("{}", paws_release::implicit_upload_warning(in_actions));
+    }
     // Archive names drop the "v" prefix (established convention, matches
     // prereleases already published); the prebuilt builder image tag does
     // not — `release.yaml`'s build-builders job tags it from the raw
     // ref/tag name (`v0.0.1-prerelease.2`), so `builder_version` below
     // must match that exactly, not the stripped archive-naming version.
-    let version = raw_tag.trim_start_matches('v').to_string();
+    let version = tag.trim_start_matches('v').to_string();
 
     let target_config = paws_release::target_config(&target).ok_or_else(|| {
         anyhow::anyhow!(
@@ -2447,7 +2450,7 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
             triple: &target,
             package: pkg,
             binary_name: bin_name,
-            builder_version: &raw_tag,
+            builder_version: &tag,
         };
 
         let binary_path = if let Some(local_builder_dir) = &local_builder_dir {
@@ -2491,13 +2494,11 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
     package_zip(&std::env::current_dir()?, &archive_path, &relative_binaries).await?;
     println!("release: packaged {}", archive_path.display());
 
-    if no_upload {
+    if !upload_mode.uploads() {
         println!("release: --no-upload set, skipping GitHub upload");
         return Ok(());
     }
 
-    let tag = tag
-        .ok_or_else(|| anyhow::anyhow!("--tag is required to upload (or set $GITHUB_REF_NAME)"))?;
     let (client, repository) = release_client(repository).await?;
     if draft {
         let release_id = client.get_or_create_draft_release(&tag, prerelease).await?;
@@ -2538,10 +2539,11 @@ async fn release_client(
     Ok((client, repository))
 }
 
-/// `--tag`, falling back to `$GITHUB_REF_NAME`.
+/// `--tag`, falling back to `$GITHUB_REF_NAME` only on a tag ref.
 fn release_tag(tag: Option<String>) -> anyhow::Result<String> {
-    tag.or_else(|| std::env::var("GITHUB_REF_NAME").ok())
-        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))
+    let github_ref = std::env::var("GITHUB_REF").ok();
+    let github_ref_name = std::env::var("GITHUB_REF_NAME").ok();
+    paws_release::resolve_release_tag(tag, github_ref.as_deref(), github_ref_name.as_deref())
 }
 
 /// The manifest `paws release publish` must find: `--expect-release-id`
@@ -4024,6 +4026,32 @@ mod tests {
         assert!(expected_release_manifest(Some(7), Some("not json")).is_err());
         assert!(expected_release_manifest(None, None).unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `--upload` is the explicit opt-in; it can't be combined with
+    /// `--no-upload`, and over MCP it defaults to off like every flag.
+    #[test]
+    fn release_upload_is_an_opt_in_that_conflicts_with_no_upload() {
+        use clap::Parser;
+
+        let base = ["paws", "release", "--target", "x86_64-unknown-linux-gnu"];
+        let cli =
+            Cli::try_parse_from(base.iter().copied().chain(["--upload"])).expect("--upload parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(args.upload && !args.no_upload);
+
+        let err = Cli::try_parse_from(base.iter().copied().chain(["--upload", "--no-upload"]))
+            .expect_err("--upload and --no-upload conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let release: ReleaseArgs =
+            serde_json::from_str(r#"{"target": "x86_64-unknown-linux-gnu"}"#).unwrap();
+        assert!(!release.upload && !release.no_upload);
+        let release: ReleaseArgs =
+            serde_json::from_str(r#"{"target": "x", "upload": true}"#).unwrap();
+        assert!(release.upload);
     }
 
     /// The default must not change for existing consumers: no `--draft`
