@@ -139,8 +139,10 @@ pub fn is_wasm_project(dir: &Path) -> bool {
 /// measure.
 ///
 /// `sccache` (see [`Sccache`]) is `None` unless the host asked for it: when
-/// set, the image gains a pinned, checksummed `sccache`, every step gets its
-/// settings (credentials as Dagger secrets only), and the build step prints
+/// set, the image gains a pinned, checksummed `sccache` (an install failure
+/// only prints a note), every step gets its settings (credentials as Dagger
+/// secrets only), each compiling step (clippy, build, test, coverage) turns
+/// on `RUSTC_WRAPPER` only if the binary is there, and the build step prints
 /// `sccache --show-stats` after cargo, inside the same step — each step is
 /// its own process tree, so the server and its counters end with it.
 pub fn dagger_pipeline_args(
@@ -165,22 +167,42 @@ pub fn dagger_pipeline_args(
             for (name, value) in &sccache.env {
                 pipeline = pipeline.env(name, value);
             }
-            for name in &sccache.secrets {
-                pipeline = pipeline.secret_env(name);
+            for (name, host_env) in &sccache.secrets {
+                pipeline = pipeline.secret_env_as(name, host_env);
             }
             pipeline
         }
         None => container.open(source_dir, &base)?,
     }
     .workdir(SOURCE_ROOT);
-    let build = |command: Vec<String>| with_sccache_stats(sccache.is_some(), command);
+    let on = sccache.is_some();
+    let compile = |command: Vec<String>| {
+        if on {
+            Sccache::wrap_step(command, false)
+        } else {
+            command
+        }
+    };
+    let build = |command: Vec<String>| {
+        if on {
+            Sccache::wrap_step(command, true)
+        } else {
+            command
+        }
+    };
+    let coverage_cmd = ["cargo", "llvm-cov", "--workspace", "--summary-only"]
+        .map(String::from)
+        .to_vec();
 
     pipeline = if is_wasm {
         pipeline
             .exec(["rustup", "target", "add", WASM_TARGET])
             .exec(["rustup", "component", "add", "rustfmt", "clippy"])
             .exec(cargo.fmt())
-            .exec(cargo.command("clippy", &["--target", WASM_TARGET, "--", "-D", "warnings"]))
+            .exec(compile(cargo.command(
+                "clippy",
+                &["--target", WASM_TARGET, "--", "-D", "warnings"],
+            )))
             .exec(build(
                 cargo.command("build", &["--target", WASM_TARGET, "--verbose"]),
             ))
@@ -188,32 +210,12 @@ pub fn dagger_pipeline_args(
         pipeline
             .exec(["rustup", "component", "add", "rustfmt", "clippy"])
             .exec(cargo.fmt())
-            .exec(cargo.command("clippy", &["--", "-D", "warnings"]))
+            .exec(compile(cargo.command("clippy", &["--", "-D", "warnings"])))
             .exec(build(cargo.command("build", &["--verbose"])))
-            .exec(cargo.command("test", &["--verbose"]))
-            .exec_if(
-                coverage,
-                ["cargo", "llvm-cov", "--workspace", "--summary-only"],
-            )
+            .exec(compile(cargo.command("test", &["--verbose"])))
+            .exec_if(coverage, compile(coverage_cmd))
     };
     Ok(container.finish(pipeline))
-}
-
-/// `command` unchanged, or (with sccache on) run through `sh` so `sccache
-/// --show-stats` follows it in the same step, keeping cargo's exit status
-/// and never failing on the stats themselves.
-fn with_sccache_stats(enabled: bool, command: Vec<String>) -> Vec<String> {
-    if !enabled {
-        return command;
-    }
-    let mut wrapped = vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        r#""$@"; status=$?; sccache --show-stats || true; exit $status"#.to_string(),
-        "sh".to_string(),
-    ];
-    wrapped.extend(command);
-    wrapped
 }
 
 #[cfg(test)]
@@ -242,8 +244,8 @@ mod tests {
         let vars = [
             ("SCCACHE_BUCKET", "sccache"),
             ("SCCACHE_ENDPOINT", "https://s3.example.test"),
-            ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
-            ("AWS_SECRET_ACCESS_KEY", "s3cr3t-value"),
+            ("SCCACHE_AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            ("SCCACHE_AWS_SECRET_ACCESS_KEY", "s3cr3t-value"),
         ];
         Sccache::resolve(false, |name| {
             vars.iter()
@@ -285,14 +287,14 @@ mod tests {
     fn sccache_installs_into_the_image_before_the_source_is_copied() {
         let args = args_with_sccache(false);
         let dockerfile = args.iter().find(|a| a.starts_with("--contents=")).unwrap();
-        let install = dockerfile.find("RUN set -eu; case").unwrap();
+        let install = dockerfile.find("RUN (case").unwrap();
         let copy = dockerfile.find("COPY . /src").unwrap();
         assert!(install < copy, "{dockerfile}");
         assert!(dockerfile.contains(sccache::SCCACHE_VERSION));
     }
 
     #[test]
-    fn sccache_sets_the_wrapper_and_passes_credentials_only_as_secrets() {
+    fn sccache_passes_credentials_only_as_secrets_under_sccache_host_names() {
         let args = args_with_sccache(false);
         let env_value = |name: &str| {
             let i = args
@@ -301,11 +303,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} missing: {args:?}"));
             (args[i - 1].clone(), args[i + 1].clone())
         };
-        assert_eq!(
-            env_value("RUSTC_WRAPPER"),
-            ("with-env-variable".into(), "--value=sccache".into())
+        // Never a static wrapper: a failed install must not break cargo.
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--name=RUSTC_WRAPPER" || a == "--name=CARGO_INCREMENTAL"),
+            "{args:?}"
         );
-        assert_eq!(env_value("CARGO_INCREMENTAL").1, "--value=0");
         assert_eq!(env_value("SCCACHE_BUCKET").1, "--value=sccache");
         assert_eq!(env_value("SCCACHE_REGION").1, "--value=us-east-1");
         for secret in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
@@ -313,10 +317,16 @@ mod tests {
                 env_value(secret),
                 (
                     "with-secret-variable".into(),
-                    format!("--secret=env:{secret}")
+                    format!("--secret=env:SCCACHE_{secret}")
                 )
             );
         }
+        assert!(
+            !args.iter().any(|a| a == "--secret=env:AWS_ACCESS_KEY_ID"
+                || a == "--secret=env:AWS_SECRET_ACCESS_KEY"
+                || a == "--secret=env:AWS_SESSION_TOKEN"),
+            "the generic host AWS_* variables are never read"
+        );
         assert!(
             !args
                 .iter()
@@ -339,11 +349,44 @@ mod tests {
                 .iter()
                 .find(|a| a.starts_with("--args=sh,-c,") && a.ends_with(build))
                 .unwrap_or_else(|| panic!("no wrapped build step: {args:?}"));
-            assert!(step.contains("sccache --show-stats || true; exit $status"));
-            // fmt/clippy/test keep their exact shape.
+            assert!(step.contains("if command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0; fi"));
+            assert!(step.contains("sccache --show-stats || true; fi; exit $status"));
+            // fmt compiles nothing and keeps its exact shape.
             assert!(args.contains(&"--args=cargo,fmt,--,--check".to_string()));
         }
-        assert!(args_with_sccache(false).contains(&"--args=cargo,test,--verbose".to_string()));
+    }
+
+    /// Every compiling step gets the conditional wrapper, so a failed
+    /// install leaves each of them an ordinary cargo run.
+    #[test]
+    fn sccache_wraps_every_compiling_step_conditionally() {
+        let args = dagger_pipeline_args(
+            "/host/src",
+            false,
+            true,
+            BASE_IMAGE,
+            &CargoOptions::default(),
+            &ContainerOptions::default(),
+            Some(&sccache()),
+        )
+        .unwrap();
+        for tail in [
+            "sh,cargo,clippy,--,-D,warnings",
+            "sh,cargo,build,--verbose",
+            "sh,cargo,test,--verbose",
+            "sh,cargo,llvm-cov,--workspace,--summary-only",
+        ] {
+            let step = args
+                .iter()
+                .find(|a| a.starts_with("--args=sh,-c,") && a.ends_with(tail))
+                .unwrap_or_else(|| panic!("{tail} not wrapped: {args:?}"));
+            assert!(step.contains("if command -v sccache"), "{step}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--args=cargo,") && a != "--args=cargo,fmt,--,--check")
+        );
     }
 
     #[test]

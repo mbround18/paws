@@ -4,18 +4,27 @@
 #   scripts/sccache-env.sh          set up: install sccache and turn it on
 #   scripts/sccache-env.sh summary  append sccache's stats to the job summary
 #
-# Set-up is a no-op (one note, exit 0) unless AWS_ACCESS_KEY_ID is non-empty,
+# Set-up is a no-op (one note, exit 0) unless SCCACHE_BUCKET and both
+# SCCACHE_AWS_ACCESS_KEY_ID and SCCACHE_AWS_SECRET_ACCESS_KEY are non-empty,
 # so a fork's pull request, a Dependabot run or a release build, none of which
-# is given a key, builds exactly as before. With a key, it installs the pinned
-# sccache release (checked against its published SHA-256), starts the server
-# with the S3 settings and credentials from this step's environment, and
-# writes RUSTC_WRAPPER/CARGO_INCREMENTAL to $GITHUB_ENV. The credentials stay
-# in this step and the server process; later cargo steps only talk to the
-# server. If the server is gone by then, SCCACHE_IGNORE_SERVER_IO_ERROR makes
-# them compile locally rather than fail.
+# is given a key, builds exactly as before. The generic AWS_* variables are
+# never read: a job's deploy credentials must not switch this on or end up in
+# the cache server. With the keys, it installs the pinned sccache release
+# (checked against its published SHA-256), starts the server with the S3
+# settings, handing it the keys as AWS_ACCESS_KEY_ID/... in the server
+# process's environment only, and writes RUSTC_WRAPPER/CARGO_INCREMENTAL to
+# $GITHUB_ENV. The credentials stay in this step and the server process
+# (never in $GITHUB_ENV); later cargo steps only talk to the server. If the
+# server is gone by then, SCCACHE_IGNORE_SERVER_IO_ERROR makes them compile
+# locally rather than fail.
 #
-# Reads: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, SCCACHE_BUCKET,
-# SCCACHE_ENDPOINT, SCCACHE_REGION (default us-east-1), SCCACHE_S3_KEY_PREFIX,
+# Every failure (no build for the architecture, download, checksum mismatch,
+# unpacking, server start) prints one note, installs nothing and exits 0, the
+# same as the install inside `paws ci --toolchain rust`'s container.
+#
+# Reads: SCCACHE_AWS_ACCESS_KEY_ID, SCCACHE_AWS_SECRET_ACCESS_KEY,
+# SCCACHE_AWS_SESSION_TOKEN (optional), SCCACHE_BUCKET, SCCACHE_ENDPOINT,
+# SCCACHE_REGION (default us-east-1), SCCACHE_S3_KEY_PREFIX,
 # SCCACHE_S3_RW_MODE (READ_ONLY for pull requests). Outside GitHub Actions it
 # prints the variables to export instead of writing $GITHUB_ENV.
 #
@@ -48,7 +57,7 @@ summary() {
 }
 
 setup() {
-  if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+  if [ -z "${SCCACHE_AWS_ACCESS_KEY_ID:-}" ] || [ -z "${SCCACHE_AWS_SECRET_ACCESS_KEY:-}" ]; then
     echo "sccache: no S3 credentials for this run (fork PR, release or local); building without it"
     return 0
   fi
@@ -82,11 +91,19 @@ setup() {
       rm -rf "$work"
       return 0
     fi
-    # A mismatch is not a download hiccup: refuse loudly.
-    echo "$sha  $work/$name.tar.gz" | sha256sum -c - >/dev/null
-    tar -xzf "$work/$name.tar.gz" -C "$work"
-    mkdir -p "$INSTALL_DIR"
-    install -m 0755 "$work/$name/sccache" "$BIN"
+    # A mismatch means the asset is not the one pinned: never run it.
+    if ! echo "$sha  $work/$name.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+      echo "sccache: checksum mismatch for $name; building without it"
+      rm -rf "$work"
+      return 0
+    fi
+    if ! { tar -xzf "$work/$name.tar.gz" -C "$work" &&
+      mkdir -p "$INSTALL_DIR" &&
+      install -m 0755 "$work/$name/sccache" "$BIN"; }; then
+      echo "sccache: unpacking failed; building without it"
+      rm -rf "$work" "$BIN"
+      return 0
+    fi
     rm -rf "$work"
   fi
 
@@ -95,7 +112,17 @@ setup() {
   # job), so it must not idle out between steps.
   export SCCACHE_IDLE_TIMEOUT=0
   "$BIN" --stop-server >/dev/null 2>&1 || true
-  if ! "$BIN" --start-server; then
+  # The keys go to the server process only, under the names sccache reads;
+  # any generic AWS_* already in this environment is dropped for it.
+  local creds=(
+    AWS_ACCESS_KEY_ID="$SCCACHE_AWS_ACCESS_KEY_ID"
+    AWS_SECRET_ACCESS_KEY="$SCCACHE_AWS_SECRET_ACCESS_KEY"
+  )
+  if [ -n "${SCCACHE_AWS_SESSION_TOKEN:-}" ]; then
+    creds+=(AWS_SESSION_TOKEN="$SCCACHE_AWS_SESSION_TOKEN")
+  fi
+  if ! env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+    -u AWS_PROFILE "${creds[@]}" "$BIN" --start-server; then
     echo "sccache: server did not start against the bucket; building without it"
     return 0
   fi

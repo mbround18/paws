@@ -47,7 +47,7 @@ Build and test a language target (node, rust, python, go, java, kotlin, ruby, ph
 - `--cache` — Persistent cache volume, repeatable: `PATH` or `NAME=PATH`, a relative PATH being relative to the directory the steps run in. Only valid with `--toolchain rust` or `tauri`
 - `--exclude` — Extra patterns to leave out of the source, comma-separated or repeated, on top of `.gitignore` and `.git`. Only valid with `--toolchain rust` or `tauri`
 - `--export` — Copy a directory out of the container when the build succeeds: `CONTAINER_PATH=HOST_PATH`, e.g. `--export ../target/release/bundle=dist/bundles` for a Tauri app's deb/rpm/ `AppImage`. A relative container path is relative to the directory the steps run in; a relative host path to the current one. Only valid with `--toolchain rust` or `tauri`
-- `--no-sccache` — Build without sccache even when `SCCACHE_BUCKET` and AWS credentials are set — only valid with `--toolchain rust`. With both set (and no flag), cargo runs through sccache against that S3-compatible bucket; see the README's Rust section
+- `--no-sccache` — Build without sccache even when `SCCACHE_BUCKET` and the `SCCACHE_AWS_*` keys are set — only valid with `--toolchain rust`. With both set (and no flag), cargo runs through sccache against that S3-compatible bucket; see the README's Rust section
 
 ## paws run
 

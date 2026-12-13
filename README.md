@@ -153,9 +153,11 @@ project):
 `paws ci --toolchain rust` can run cargo through [sccache](https://github.com/mozilla/sccache)
 backed by any S3-compatible bucket, so a fresh runner reuses compiled crates instead of
 rebuilding them. It is off unless the environment has `SCCACHE_BUCKET` **and**
-`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`; without them (a fork's pull request, say) the build
-is the ordinary uncached one. `--no-sccache` turns it off regardless, and `paws release` never
-uses it. Credentials reach the container only as Dagger secrets. Setup, including a read-only
+`SCCACHE_AWS_ACCESS_KEY_ID`/`SCCACHE_AWS_SECRET_ACCESS_KEY`; without them (a fork's pull request,
+say) the build is the ordinary uncached one. The generic `AWS_*` variables are never read, so
+deploy credentials don't end up in a container that runs `build.rs` and tests. `--no-sccache`
+turns it off regardless, and `paws release` never uses it. Credentials reach the container only
+as Dagger secrets, and a failed sccache download only costs the cache, never the build. Setup, including a read-only
 key for pull requests, is in [docs/guides/rust-sccache.md](docs/guides/rust-sccache.md).
 
 ### After installing

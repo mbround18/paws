@@ -20,7 +20,9 @@ concurrency:
 
 # sccache for the jobs that run cargo on the runner (scripts/sccache-env.sh).
 # None of these is a credential; the keys are handed only to each job's
-# "Set up sccache" step. Pull requests read the cache and never write it.
+# "Set up sccache" step, as SCCACHE_AWS_*, and the script passes them on only
+# to the sccache server process (never $GITHUB_ENV). Pull requests read the
+# cache and never write it.
 env:
   SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
   SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
@@ -177,8 +179,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       - name: Fetch dependencies
         run: cargo fetch --locked
@@ -253,8 +255,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       - name: Fetch dependencies
         run: cargo fetch --locked
@@ -334,8 +336,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       - name: Build paws
         run: cargo build -p paws-cli
@@ -388,8 +390,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       # Builds the `paws` binary under test from *this branch's own source*,
       # not a published release — actions/paws-up (used elsewhere for real
@@ -496,8 +498,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       # Same rationale as the cold job above: build from source, not a
       # published release, so this validates the fix actually on this branch.
@@ -704,8 +706,8 @@ jobs:
       - name: Set up sccache
         run: scripts/sccache-env.sh
         env:
-          AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-          AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+          SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+          SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 
       - name: Build paws
         run: cargo build -p paws-cli

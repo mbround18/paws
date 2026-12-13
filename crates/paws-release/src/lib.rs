@@ -1342,8 +1342,8 @@ mod tests {
     fn a_release_build_ignores_sccache_in_the_host_environment() {
         unsafe {
             std::env::set_var("SCCACHE_BUCKET", "sccache");
-            std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "s3cr3t-value");
+            std::env::set_var("SCCACHE_AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
+            std::env::set_var("SCCACHE_AWS_SECRET_ACCESS_KEY", "s3cr3t-value");
         }
         let request = BuildRequest {
             builder_dir: "builders/linux-gnu",
@@ -1356,8 +1356,8 @@ mod tests {
         let args = cross_build_pipeline_args("img", &request, "bin", "/host/out");
         unsafe {
             std::env::remove_var("SCCACHE_BUCKET");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+            std::env::remove_var("SCCACHE_AWS_ACCESS_KEY_ID");
+            std::env::remove_var("SCCACHE_AWS_SECRET_ACCESS_KEY");
         }
         assert!(
             !args.iter().any(|a| a.contains("sccache")

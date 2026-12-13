@@ -13,9 +13,9 @@ Set these in the environment `paws ci` runs in:
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `SCCACHE_BUCKET` | yes | Bucket name. |
-| `AWS_ACCESS_KEY_ID` | yes | Access key for the bucket. |
-| `AWS_SECRET_ACCESS_KEY` | yes | Its secret. |
-| `AWS_SESSION_TOKEN` | no | For temporary credentials. |
+| `SCCACHE_AWS_ACCESS_KEY_ID` | yes | Access key for the bucket. |
+| `SCCACHE_AWS_SECRET_ACCESS_KEY` | yes | Its secret. |
+| `SCCACHE_AWS_SESSION_TOKEN` | no | For temporary credentials. |
 | `SCCACHE_ENDPOINT` | no | Your server, e.g. `https://s3.example.com`. Leave unset for AWS. |
 | `SCCACHE_REGION` | no | Defaults to `us-east-1`; use `auto` for R2. |
 | `SCCACHE_S3_KEY_PREFIX` | no | Keeps this project's objects under a prefix, e.g. `github/my-repo/`. |
@@ -23,14 +23,24 @@ Set these in the environment `paws ci` runs in:
 | `SCCACHE_S3_USE_SSL` | no | `true` if `SCCACHE_ENDPOINT` has no `https://` but needs TLS. |
 | `SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE` | no | `true` for virtual-host addressing; path style is the default, which suits most self-hosted servers. |
 
+The keys use their own `SCCACHE_AWS_*` names on purpose. The build container
+runs your `build.rs` scripts and tests, so `paws ci` never reads the generic
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`: deploy
+credentials in those variables neither turn sccache on nor reach the container.
+Give the cache its own, narrowly scoped key.
+
 When the bucket and both keys are present, `paws ci` prints `ci: sccache on`
 and:
 
 - installs sccache (a pinned release, checked against its published SHA-256)
-  into the build image;
+  into the build image. If that fails (no network, a checksum mismatch, an
+  unsupported architecture), it prints a note, installs nothing and the build
+  runs uncached;
 - sets `RUSTC_WRAPPER=sccache` and `CARGO_INCREMENTAL=0` (sccache cannot cache
-  incremental builds);
-- passes the `AWS_*` values only as Dagger secrets, so they never appear in the
+  incremental builds) for each compiling step, only when the sccache binary is
+  there;
+- passes the keys only as Dagger secrets, under the names sccache reads
+  (`AWS_ACCESS_KEY_ID`, ...) inside the container, so they never appear in the
   build log or an image layer;
 - prints `sccache --show-stats` after the build step.
 
@@ -55,8 +65,8 @@ env:
   SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
   SCCACHE_S3_KEY_PREFIX: ${{ vars.SCCACHE_S3_KEY_PREFIX }}
   SCCACHE_S3_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
-  AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
-  AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
+  SCCACHE_AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_ACCESS_KEY_ID || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_ACCESS_KEY_ID) || '' }}
+  SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SCCACHE_RW_SECRET_ACCESS_KEY || (github.event_name == 'pull_request' && secrets.SCCACHE_RO_SECRET_ACCESS_KEY) || '' }}
 ```
 
 The bucket policy is what enforces read-only. `SCCACHE_S3_RW_MODE=READ_ONLY` only
