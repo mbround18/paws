@@ -3016,13 +3016,16 @@ pub fn render_llms_txt() -> String {
 }
 
 /// The llms.txt note on pinning `paws-up`: pinning the action does not pin
-/// the binary, so release pipelines must pin `version` as well.
+/// the binary, so release pipelines must pin `version` as well, and can opt
+/// into checking its attestation with `verify`.
 const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
      action code follows `main`, and the binary follows the newest release, \
      prereleases included. Pinning the action to a commit SHA does *not* pin the \
      binary — `version` still defaults to `latest`. In any job that holds publish \
      credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
-     and `with: version: <tag>`.\n\n";
+     and `with: version: <tag>`. Add `verify: \"true\"` to check the archive's \
+     build-provenance attestation (`gh attestation verify`) before it is unzipped; \
+     releases without an attestation fail the step.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
