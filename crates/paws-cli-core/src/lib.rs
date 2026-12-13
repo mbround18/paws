@@ -2982,6 +2982,7 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         private_key,
         private_key_file,
         repository,
+        permissions,
     } = args;
 
     let client_id = client_id
@@ -3016,7 +3017,23 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         client_id,
         private_key_pem,
     };
-    let token = paws_environment::mint_github_app_installation_token(&creds, owner, repo).await?;
+    let token_permissions = if permissions.is_empty() {
+        paws_environment::TokenPermissions::AppDefault
+    } else {
+        paws_environment::TokenPermissions::Custom(
+            permissions
+                .iter()
+                .map(|entry| paws_environment::parse_token_permission(entry))
+                .collect::<anyhow::Result<_>>()?,
+        )
+    };
+    let token = paws_environment::mint_github_app_installation_token_with(
+        &creds,
+        owner,
+        repo,
+        &token_permissions,
+    )
+    .await?;
 
     let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
     let output = token_output(&token, in_actions);
