@@ -8,9 +8,22 @@ use crate::McpSetupArgs;
 
 const SERVER_NAME: &str = "paws";
 
+/// The `paws` that should serve MCP: this very binary, by absolute path.
+/// A bare `"paws"` would be looked up on `PATH` when the client launches it,
+/// and a `PATH` with a repo-local entry (`./bin`, `node_modules/.bin`, a
+/// direnv `PATH_add`) would let a cloned repo's own `paws` run as the server.
+fn server_command() -> String {
+    std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_or_else(
+            |_| "paws".to_string(),
+            |exe| exe.to_string_lossy().into_owned(),
+        )
+}
+
 fn server_entry() -> serde_json::Value {
     serde_json::json!({
-        "command": "paws",
+        "command": server_command(),
         "args": ["mcp", "serve"],
     })
 }
@@ -160,10 +173,7 @@ mod tests {
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            written["mcpServers"]["paws"]["command"],
-            serde_json::json!("paws")
-        );
+        assert_eq!(written["mcpServers"]["paws"], server_entry());
         assert_eq!(
             written["mcpServers"].as_object().unwrap().len(),
             1,
@@ -171,6 +181,22 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn server_entry_runs_this_binary_by_absolute_path() {
+        let entry = server_entry();
+        let command = entry["command"].as_str().unwrap();
+        assert!(
+            std::path::Path::new(command).is_absolute(),
+            "{command} should be absolute, not looked up on PATH"
+        );
+        assert_eq!(
+            std::path::Path::new(command),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+        assert_eq!(entry["args"], serde_json::json!(["mcp", "serve"]));
+        assert_eq!(entry.as_object().unwrap().len(), 2);
     }
 
     #[test]
