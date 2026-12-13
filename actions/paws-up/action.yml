@@ -18,7 +18,9 @@ inputs:
     description: >-
       paws version to install, e.g. "v0.0.1-prerelease.1". Defaults to the
       most recent GitHub Release (prereleases included — this is meant for
-      fast dogfooding iteration, not just stable pins).
+      fast dogfooding iteration, not just stable pins). Pinning this action
+      to a commit does not pin the binary; release pipelines should set
+      this to an explicit tag as well.
     required: false
     default: "latest"
   git-ref:

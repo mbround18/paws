@@ -2834,6 +2834,14 @@ pub fn render_llms_txt() -> String {
              CI/CD, separate from the CLI subcommands above — `paws workflow generate` scaffolds \
              a starter workflow using these automatically.\n\n",
         );
+        out.push_str(
+            "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
+             action code follows `main`, and the binary follows the newest release, \
+             prereleases included. Pinning the action to a commit SHA does *not* pin the \
+             binary — `version` still defaults to `latest`. In any job that holds publish \
+             credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+             and `with: version: <tag>`.\n\n",
+        );
         for action in &actions {
             let _ = write!(out, "### {}\n\n", action.id);
             if !action.description.is_empty() {
