@@ -245,6 +245,12 @@ jobs:
     name: verify the published release
     needs: release
     runs-on: ubuntu-latest
+    # id-token + attestations: sign build-provenance attestations for the
+    # published archives (Sigstore, keyless via this run's OIDC token).
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -265,3 +271,23 @@ jobs:
         run: |
           chmod +x bootstrap/paws
           ./scripts/verify-release.sh "$RELEASE_TAG" ./bootstrap/paws
+
+      # Provenance for every archive, attested only after the gate above has
+      # confirmed the release is complete and each binary is what it claims.
+      # Lets anyone check an archive came from this workflow in this repo:
+      #   gh attestation verify paws-<ver>-<target>.zip --repo mbround18/paws
+      # Archives are downloaded from the published release, so the digests
+      # attested are exactly the bytes users fetch.
+      - name: Download published archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p attest
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.zip' --dir attest
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: attest/*.zip
