@@ -1,6 +1,13 @@
-.PHONY: ci ci-e2e ci-all hooks build release fixtures clean complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
+.PHONY: ci ci-e2e ci-all hooks build release fixtures clean gc gc-incremental gc-build-dirs complexity quality clippy complexity-clippy llvm-lines deps-check cargo-chef cargo-chef-plan cargo-chef-cook
 
 PARALLEL ?= 4
+
+# `make gc` (and `make build`, which runs it first) prunes stale build output.
+# GC_DAYS: age after which unused target/ output goes. GC_DOCKER_KEEP: cap on
+# the Docker build cache (least recently used layers go first).
+# scripts/gc-incremental.sh also reads GC_INCREMENTAL_KEEP / GC_INCREMENTAL_MAX_MB.
+GC_DAYS        ?= 14
+GC_DOCKER_KEEP ?= 40GB
 
 # Toolchain images paws ci/docker pulls directly (see docs/ROADMAP.md's
 # "Base image version policy") -- kept as an explicit allowlist rather than
@@ -15,7 +22,7 @@ PAWS_IMAGES := \
 	astral/uv:python3.13-trixie-slim \
 	eclipse-temurin:21-jdk-jammy
 
-build:
+build: gc
 	cargo build --workspace
 
 # The CI gate, run locally before pushing. `ci` is the "build, test, lint"
@@ -83,6 +90,28 @@ complexity: quality llvm-lines deps-check
 # are actually about. Override concurrency with `make fixtures PARALLEL=8`.
 fixtures: release
 	PARALLEL=$(PARALLEL) ./scripts/run-fixtures.sh
+
+# Hygiene, never fails: cargo-sweep for stale target/ output, a cap on
+# incremental dirs, cargo 1.100's per-crate build dirs (which cargo-sweep 0.8
+# misses), and the Docker build cache. Never prunes volumes, containers or
+# images -- this Docker daemon is shared with other projects (see `clean`).
+gc: gc-incremental gc-build-dirs
+	@if command -v cargo-sweep >/dev/null; then \
+		cargo sweep --time $(GC_DAYS) >/dev/null || true; \
+	else \
+		echo "gc: cargo-sweep is not installed (cargo install cargo-sweep --locked)"; \
+	fi
+	@if docker info >/dev/null 2>&1; then \
+		docker builder prune -f --max-used-space $(GC_DOCKER_KEEP) >/dev/null || true; \
+	else \
+		echo "gc: Docker is not running; build cache not pruned"; \
+	fi
+
+gc-incremental:
+	@scripts/gc-incremental.sh
+
+gc-build-dirs:
+	@GC_DAYS=$(GC_DAYS) scripts/gc-build-dirs.sh
 
 # Reclaims disk space `make fixtures` (or any real paws ci/docker run)
 # accumulates: Dagger's own internal build cache (freed by recreating its
