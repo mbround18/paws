@@ -406,6 +406,7 @@ fn check_ci_flag_scopes(
     toolchain: Option<Toolchain>,
     targets: &[String],
     coverage: bool,
+    no_sccache: bool,
     publish_artifacts: bool,
     cargo: &paws_rust::CargoOptions,
     container_flags: &ContainerFlags,
@@ -415,6 +416,9 @@ fn check_ci_flag_scopes(
     }
     if coverage && toolchain != Some(Toolchain::Rust) {
         anyhow::bail!("--coverage is only valid with --toolchain rust");
+    }
+    if no_sccache && toolchain != Some(Toolchain::Rust) {
+        anyhow::bail!("--no-sccache is only valid with --toolchain rust");
     }
     if publish_artifacts && toolchain != Some(Toolchain::Esp32) {
         anyhow::bail!("--publish-artifacts is only valid with --toolchain esp32");
@@ -437,6 +441,9 @@ fn check_ci_flag_scopes(
     Ok(())
 }
 
+// One flat dispatch over every `paws ci` flag; splitting it would only move
+// the destructuring somewhere else.
+#[allow(clippy::too_many_lines)]
 async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
     let CiArgs {
         source,
@@ -456,6 +463,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         cache,
         exclude,
         export,
+        no_sccache,
     } = args;
 
     let cargo = paws_rust::CargoOptions {
@@ -475,6 +483,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         toolchain,
         &targets,
         coverage,
+        no_sccache,
         publish_artifacts,
         &cargo,
         &container_flags,
@@ -535,6 +544,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
                 &source_dir,
                 silent,
                 coverage,
+                no_sccache,
                 image.as_deref(),
                 &cargo,
                 container_flags,
@@ -712,6 +722,7 @@ async fn ci_rust(
     source_dir: &std::path::Path,
     silent: bool,
     coverage: bool,
+    no_sccache: bool,
     image: Option<&str>,
     cargo: &paws_rust::CargoOptions,
     container_flags: ContainerFlags,
@@ -743,6 +754,19 @@ async fn ci_rust(
     if let Some(export) = &container.export {
         println!("ci: exporting {} to {}", export.path, export.destination);
     }
+    // Runtime-driven: the host environment decides, `--no-sccache` vetoes.
+    // `paws release` never goes through here, so release binaries are never
+    // built from cached objects.
+    let sccache = match paws_rust::Sccache::from_env(no_sccache) {
+        Ok(sccache) => {
+            println!("ci: sccache on (S3 bucket from SCCACHE_BUCKET)");
+            Some(sccache)
+        }
+        Err(disabled) => {
+            println!("ci: sccache {disabled}");
+            None
+        }
+    };
     let args = paws_rust::dagger_pipeline_args(
         &dir.to_string_lossy(),
         is_wasm,
@@ -750,6 +774,7 @@ async fn ci_rust(
         image.unwrap_or(paws_rust::BASE_IMAGE),
         cargo,
         &container,
+        sccache.as_ref(),
     )?;
     run_dagger_core(&args, silent).await?;
     println!("ci: rust build/test succeeded");
@@ -2320,6 +2345,7 @@ pub async fn run_helm(args: HelmArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_lines)]
 pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
     let ReleaseArgs {
+        command,
         target,
         list_targets,
         source,
@@ -2329,9 +2355,16 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         tag,
         prerelease,
         repository,
+        draft,
         no_upload,
         skip_smoke_test,
     } = args;
+
+    match command {
+        Some(ReleaseCommand::Publish(publish)) => return run_release_publish(publish).await,
+        Some(ReleaseCommand::Manifest(manifest)) => return run_release_manifest(manifest).await,
+        None => {}
+    }
 
     // Answered before any other validation so it works with no other flags —
     // it is a query, not a build.
@@ -2444,6 +2477,35 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
 
     let tag = tag
         .ok_or_else(|| anyhow::anyhow!("--tag is required to upload (or set $GITHUB_REF_NAME)"))?;
+    let (client, repository) = release_client(repository).await?;
+    if draft {
+        let release_id = client.get_or_create_draft_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // The draft can't be found by tag, so check the tag's only release
+        // (draft or not) holds the asset — a second one means a split.
+        client.verify_asset_staged(&tag, &archive).await?;
+        println!(
+            "release: uploaded {archive} to draft release {repository}@{tag}; publish it with \
+             `paws release publish --tag {tag}`"
+        );
+    } else {
+        let release_id = client.get_or_create_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // A successful upload is not the same as a published asset: a
+        // create-race can land it on a duplicate release while this job's own
+        // view stays consistent. Check the release the tag actually resolves to.
+        client.verify_asset_published(&tag, &archive).await?;
+        println!("release: uploaded {archive} to {repository}@{tag}");
+    }
+
+    Ok(())
+}
+
+/// `--repository` (or `$GITHUB_REPOSITORY`) resolved into an authenticated
+/// release client, plus the `owner/repo` string for messages.
+async fn release_client(
+    repository: Option<String>,
+) -> anyhow::Result<(GitHubReleaseClient, String)> {
     let repository = repository
         .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
         .ok_or_else(|| anyhow::anyhow!("--repository is required (or set $GITHUB_REPOSITORY)"))?;
@@ -2451,16 +2513,64 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--repository must be \"owner/repo\", got {repository}"))?;
     let token = paws_environment::resolve_github_token(owner, repo).await?;
-
     let client = GitHubReleaseClient::new(owner.to_string(), repo.to_string(), token);
-    let release_id = client.get_or_create_release(&tag, prerelease).await?;
-    client.upload_asset(release_id, &archive_path).await?;
-    // A successful upload is not the same as a published asset: a
-    // create-race can land it on a duplicate release while this job's own
-    // view stays consistent. Check the release the tag actually resolves to.
-    client.verify_asset_published(&tag, &archive).await?;
-    println!("release: uploaded {archive} to {repository}@{tag}");
+    Ok((client, repository))
+}
 
+/// `--tag`, falling back to `$GITHUB_REF_NAME`.
+fn release_tag(tag: Option<String>) -> anyhow::Result<String> {
+    tag.or_else(|| std::env::var("GITHUB_REF_NAME").ok())
+        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))
+}
+
+/// The manifest `paws release publish` must find: `--expect-release-id`
+/// plus `--expect-assets` (inline JSON, or `@path` to a JSON file). clap
+/// already requires the two together.
+fn expected_release_manifest(
+    release_id: Option<u64>,
+    assets: Option<&str>,
+) -> anyhow::Result<Option<paws_release::ReleaseManifest>> {
+    let (Some(release_id), Some(assets)) = (release_id, assets) else {
+        return Ok(None);
+    };
+    let json = match assets.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --expect-assets file {path}"))?,
+        None => assets.to_string(),
+    };
+    let assets = serde_json::from_str(&json)
+        .context("--expect-assets must be a JSON object of asset name to \"sha256:<hex>\"")?;
+    Ok(Some(paws_release::ReleaseManifest { release_id, assets }))
+}
+
+/// `paws release manifest`: prints the tag's release id and asset digests.
+async fn run_release_manifest(args: ReleaseManifestArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let (client, _repository) = release_client(args.repository).await?;
+    let manifest = client.release_manifest(&tag).await?;
+    println!("{}", serde_json::to_string(&manifest)?);
+    Ok(())
+}
+
+/// `paws release publish`: flips the tag's draft release to published.
+async fn run_release_publish(args: ReleasePublishArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let expected =
+        expected_release_manifest(args.expect_release_id, args.expect_assets.as_deref())?;
+    let (client, repository) = release_client(args.repository).await?;
+    match client
+        .publish_draft_release(&tag, expected.as_ref())
+        .await?
+    {
+        paws_release::PublishOutcome::Published(id) => {
+            println!("release: published draft release {id} for {repository}@{tag}");
+        }
+        paws_release::PublishOutcome::AlreadyPublished(id) => {
+            println!(
+                "release: {repository}@{tag} (release {id}) is already published; nothing to do"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3114,6 +3224,7 @@ mod tests {
             cache: vec![],
             exclude: vec![],
             export: None,
+            no_sccache: false,
         }
     }
 
@@ -3741,6 +3852,121 @@ mod tests {
     /// `ReleaseArgs.target` is the one field that's genuinely required on
     /// both sides (`target: String` has no clap `default_value` either), so
     /// it's deserialized from `{"target": "x"}` instead of `{}`.
+    /// `paws release publish` is a subcommand of a command that otherwise
+    /// takes only flags; both shapes have to keep parsing.
+    #[test]
+    fn release_parses_both_the_build_flags_and_the_publish_subcommand() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--tag",
+            "v1.0.0",
+            "--draft",
+        ])
+        .expect("build flags still parse");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(args.draft);
+        assert!(args.command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--repository",
+            "octo/repo",
+        ])
+        .expect("publish subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        assert_eq!(publish.tag.as_deref(), Some("v1.0.0"));
+        assert_eq!(publish.repository.as_deref(), Some("octo/repo"));
+    }
+
+    /// `publish --expect-*` takes the manifest `verify` recorded; one flag
+    /// without the other is rejected rather than half-checked.
+    #[test]
+    fn release_publish_expectations_parse_and_require_each_other() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--expect-release-id",
+            "31",
+            "--expect-assets",
+            r#"{"a.zip":"sha256:aa"}"#,
+        ])
+        .expect("publish with expectations parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        let expected =
+            expected_release_manifest(publish.expect_release_id, publish.expect_assets.as_deref())
+                .unwrap()
+                .expect("both flags given");
+        assert_eq!(expected.release_id, 31);
+        assert_eq!(expected.assets["a.zip"], "sha256:aa");
+
+        for lone in [["--expect-release-id", "31"], ["--expect-assets", "{}"]] {
+            let mut command_line = vec!["paws", "release", "publish", "--tag", "v1.0.0"];
+            command_line.extend(lone);
+            assert!(
+                Cli::try_parse_from(command_line).is_err(),
+                "{lone:?} alone must fail"
+            );
+        }
+
+        let cli = Cli::try_parse_from(["paws", "release", "manifest", "--tag", "v1.0.0"])
+            .expect("manifest subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(matches!(args.command, Some(ReleaseCommand::Manifest(_))));
+    }
+
+    #[test]
+    fn expected_assets_are_read_from_a_file_with_at_prefix() {
+        let dir = std::env::temp_dir().join(format!("paws-expect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assets.json");
+        std::fs::write(&path, r#"{"b.zip":"sha256:bb"}"#).unwrap();
+        let expected = expected_release_manifest(Some(7), Some(&format!("@{}", path.display())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected.assets["b.zip"], "sha256:bb");
+        assert!(expected_release_manifest(Some(7), Some("not json")).is_err());
+        assert!(expected_release_manifest(None, None).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The default must not change for existing consumers: no `--draft`
+    /// means a published release, exactly as before.
+    #[test]
+    fn release_is_not_a_draft_by_default() {
+        let release: ReleaseArgs =
+            serde_json::from_str(r#"{"target": "x86_64-unknown-linux-gnu"}"#).unwrap();
+        assert!(!release.draft);
+        assert!(release.command.is_none());
+    }
+
     #[test]
     fn every_tool_args_struct_deserializes_from_an_empty_object() {
         serde_json::from_str::<McpSetupArgs>("{}").expect("McpSetupArgs");
