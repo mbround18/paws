@@ -84,10 +84,52 @@ fn sign_app_jwt(creds: &GitHubAppCredentials) -> Result<String> {
         .context("failed to sign the GitHub App JWT")
 }
 
+/// Which permissions a minted installation token carries. Every variant is
+/// restricted to the one repository it is minted for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenPermissions {
+    /// [`INSTALLATION_TOKEN_PERMISSIONS`]: what paws's own GitHub writes need.
+    /// If the App lacks one of them, retries once with the App's own set.
+    Minimal,
+    /// The App's full permission set, as granted on its installation.
+    AppDefault,
+    /// Exactly these `(permission, level)` pairs, e.g. `("packages", "write")`.
+    /// A 422 (the App lacks one) is an error: the caller asked for them.
+    Custom(Vec<(String, String)>),
+}
+
+/// Parses `NAME=LEVEL` (e.g. `packages=write`) for `--permission`.
+pub fn parse_token_permission(entry: &str) -> Result<(String, String)> {
+    let (name, level) = entry.split_once('=').with_context(|| {
+        format!("--permission {entry:?} must be NAME=LEVEL, e.g. packages=write")
+    })?;
+    let valid_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    if !valid_name {
+        anyhow::bail!("--permission {entry:?}: {name:?} is not a GitHub App permission name");
+    }
+    if !matches!(level, "read" | "write" | "admin") {
+        anyhow::bail!("--permission {entry:?}: level must be read, write or admin");
+    }
+    Ok((name.to_string(), level.to_string()))
+}
+
+/// [`mint_github_app_installation_token_with`] using
+/// [`TokenPermissions::Minimal`], the narrowest set paws's own writes need.
 pub async fn mint_github_app_installation_token(
     creds: &GitHubAppCredentials,
     owner: &str,
     repo: &str,
+) -> Result<String> {
+    mint_github_app_installation_token_with(creds, owner, repo, &TokenPermissions::Minimal).await
+}
+
+/// Mints an installation token restricted to `owner/repo`, carrying
+/// `permissions`. Never mints an unscoped token.
+pub async fn mint_github_app_installation_token_with(
+    creds: &GitHubAppCredentials,
+    owner: &str,
+    repo: &str,
+    permissions: &TokenPermissions,
 ) -> Result<String> {
     let jwt = sign_app_jwt(creds)?;
 
@@ -119,22 +161,81 @@ pub async fn mint_github_app_installation_token(
         .and_then(serde_json::Value::as_u64)
         .context("GitHub's repository-installation response had no \"id\" field")?;
 
-    let access_token: serde_json::Value = auth_headers(client.post(format!(
-        "https://api.github.com/app/installations/{installation_id}/access_tokens"
-    )))
-    .send()
-    .await
-    .context("failed to reach GitHub's installation access-tokens API")?
-    .error_for_status()
-    .context("GitHub rejected the installation access-token request")?
-    .json()
-    .await
-    .context("failed to parse GitHub's installation access-token response")?;
+    let access_tokens_url =
+        format!("https://api.github.com/app/installations/{installation_id}/access_tokens");
+    let request_token = |permissions: &TokenPermissions| {
+        auth_headers(client.post(&access_tokens_url))
+            .json(&installation_token_request_body(repo, permissions))
+            .send()
+    };
+    let mut response = request_token(permissions)
+        .await
+        .context("failed to reach GitHub's installation access-tokens API")?;
+    // GitHub answers 422 when the body asks for a permission the App was never
+    // granted. For the default minimal set, retry once still scoped to this
+    // one repository, but with the App's own permission set. Never fall back
+    // to an unscoped token: that would cover every repository in the
+    // installation. An explicit --permission set is not second-guessed.
+    if *permissions == TokenPermissions::Minimal
+        && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    {
+        eprintln!(
+            "auth: the GitHub App lacks one of the requested permissions; retrying with the token scoped to {owner}/{repo} only"
+        );
+        response = request_token(&TokenPermissions::AppDefault)
+            .await
+            .context("failed to reach GitHub's installation access-tokens API")?;
+    }
+    let access_token: serde_json::Value = response
+        .error_for_status()
+        .context("GitHub rejected the installation access-token request")?
+        .json()
+        .await
+        .context("failed to parse GitHub's installation access-token response")?;
     access_token
         .get("token")
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
         .context("GitHub's installation access-token response had no \"token\" field")
+}
+
+/// The permissions every `paws` GitHub write needs, and no more: `contents`
+/// for releases, asset uploads, tags and contents-API commits (helm, llms,
+/// docs, semver); `issues` and `pull_requests` for `paws assign`
+/// (and semver's commit-to-PR lookup); `metadata` is always required.
+const INSTALLATION_TOKEN_PERMISSIONS: [(&str, &str); 4] = [
+    ("contents", "write"),
+    ("issues", "write"),
+    ("pull_requests", "write"),
+    ("metadata", "read"),
+];
+
+/// Body for `POST /app/installations/{id}/access_tokens`. It always restricts
+/// the token to `repo` (the bare name, no owner), so a token leaked from one
+/// repository's CI job can't write to its siblings in the same installation,
+/// and adds a `permissions` object unless `permissions` is
+/// [`TokenPermissions::AppDefault`].
+fn installation_token_request_body(
+    repo: &str,
+    permissions: &TokenPermissions,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "repositories": [repo] });
+    let pairs: Vec<(&str, &str)> = match permissions {
+        TokenPermissions::Minimal => INSTALLATION_TOKEN_PERMISSIONS.to_vec(),
+        TokenPermissions::AppDefault => Vec::new(),
+        TokenPermissions::Custom(pairs) => pairs
+            .iter()
+            .map(|(name, level)| (name.as_str(), level.as_str()))
+            .collect(),
+    };
+    if !pairs.is_empty() {
+        body["permissions"] = pairs
+            .into_iter()
+            .map(|(name, level)| (name.to_string(), serde_json::json!(level)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    body
 }
 
 /// Resolves a GitHub token for `owner/repo`: mints a fresh GitHub App
@@ -362,6 +463,58 @@ mod tests {
 
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn token_request_is_scoped_to_one_repository_and_minimal_permissions() {
+        let body = installation_token_request_body("paws", &TokenPermissions::Minimal);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "repositories": ["paws"],
+                "permissions": {
+                    "contents": "write",
+                    "issues": "write",
+                    "pull_requests": "write",
+                    "metadata": "read",
+                },
+            })
+        );
+    }
+
+    /// The 422 retry drops `permissions` but must keep `repositories`: an
+    /// unscoped token would cover every repository in the installation.
+    #[test]
+    fn token_request_retry_keeps_the_repository_scope() {
+        let body = installation_token_request_body("paws", &TokenPermissions::AppDefault);
+        assert_eq!(body, serde_json::json!({ "repositories": ["paws"] }));
+    }
+
+    #[test]
+    fn a_custom_permission_set_is_sent_exactly() {
+        let permissions = TokenPermissions::Custom(vec![
+            ("contents".to_string(), "write".to_string()),
+            ("packages".to_string(), "write".to_string()),
+        ]);
+        let body = installation_token_request_body("paws", &permissions);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "repositories": ["paws"],
+                "permissions": { "contents": "write", "packages": "write" },
+            })
+        );
+    }
+
+    #[test]
+    fn token_permissions_parse_name_equals_level() {
+        assert_eq!(
+            parse_token_permission("packages=write").unwrap(),
+            ("packages".to_string(), "write".to_string())
+        );
+        assert!(parse_token_permission("packages").is_err());
+        assert!(parse_token_permission("packages=owner").is_err());
+        assert!(parse_token_permission("Pack ages=read").is_err());
+    }
 
     #[test]
     fn default_tag_author_is_paws_bot() {
