@@ -291,6 +291,7 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
         apt_packages: options.apt_packages,
         setup: options.setup,
         env: options.env,
+        secret_env: options.secret_env,
         caches: options.caches,
         excludes: options.excludes,
         commands,
@@ -365,14 +366,15 @@ fn resolve_container_options(
     workdir: &str,
     flags: ContainerFlags,
 ) -> anyhow::Result<paws_core::ContainerOptions> {
-    let env = flags
-        .env
-        .iter()
-        .map(|entry| paws_run::parse_env(entry, |name| std::env::var(name).ok()))
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut env = Vec::new();
+    let mut secret_env = Vec::new();
+    for entry in &flags.env {
+        match paws_run::parse_env(entry, |name| std::env::var(name).ok())? {
+            Some(paws_run::EnvVar::Plain(name, value)) => env.push((name, value)),
+            Some(paws_run::EnvVar::Secret(name)) => secret_env.push(name),
+            None => {}
+        }
+    }
     let scope = paws_run::cache_scope(source_dir)?;
     let caches = flags
         .cache
@@ -389,6 +391,7 @@ fn resolve_container_options(
         apt_packages: flags.apt,
         setup: flags.setup,
         env,
+        secret_env,
         caches,
         excludes: flags.exclude,
         export,
@@ -2834,6 +2837,7 @@ pub fn render_llms_txt() -> String {
              CI/CD, separate from the CLI subcommands above — `paws workflow generate` scaffolds \
              a starter workflow using these automatically.\n\n",
         );
+        out.push_str(PAWS_UP_PINNING_NOTE);
         for action in &actions {
             let _ = write!(out, "### {}\n\n", action.id);
             if !action.description.is_empty() {
@@ -2883,6 +2887,15 @@ pub fn render_llms_txt() -> String {
 
     out
 }
+
+/// The llms.txt note on pinning `paws-up`: pinning the action does not pin
+/// the binary, so release pipelines must pin `version` as well.
+const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
+     action code follows `main`, and the binary follows the newest release, \
+     prereleases included. Pinning the action to a commit SHA does *not* pin the \
+     binary — `version` still defaults to `latest`. In any job that holds publish \
+     credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+     and `with: version: <tag>`.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
@@ -3022,10 +3035,37 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
     )
     .await?;
 
+    let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    let output = token_output(&token, in_actions);
+    // The mask goes out before the token, on stderr: the Actions runner reads
+    // workflow commands there too, and stdout must stay exactly the token so
+    // `TOKEN=$(paws auth github-app)` captures nothing else.
+    eprint!("{}", output.stderr);
     eprintln!("auth: minted a GitHub App installation token for {owner}/{repo}");
-    println!("{token}");
+    print!("{}", output.stdout);
 
     Ok(())
+}
+
+/// What `paws auth github-app` writes to each stream.
+struct TokenOutput {
+    /// Exactly the token and a newline, so `$(...)` captures only the token.
+    stdout: String,
+    /// In GitHub Actions, an `::add-mask::` command for the token. Actions
+    /// only masks tokens it issued itself, so without it a call whose stdout
+    /// is not captured would print an App token into the log.
+    stderr: String,
+}
+
+fn token_output(token: &str, in_actions: bool) -> TokenOutput {
+    TokenOutput {
+        stdout: format!("{token}\n"),
+        stderr: if in_actions {
+            format!("::add-mask::{token}\n")
+        } else {
+            String::new()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -3041,6 +3081,17 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_minted_token_is_masked_on_stderr_and_stdout_is_only_the_token() {
+        let in_actions = token_output("ghs_abc", true);
+        assert_eq!(in_actions.stdout, "ghs_abc\n");
+        assert_eq!(in_actions.stderr, "::add-mask::ghs_abc\n");
+
+        let local = token_output("ghs_abc", false);
+        assert_eq!(local.stdout, "ghs_abc\n");
+        assert_eq!(local.stderr, "");
     }
 
     /// Every `CiArgs` field off, for the rejection tests below to override.
