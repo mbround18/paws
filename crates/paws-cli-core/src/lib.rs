@@ -3002,10 +3002,14 @@ pub fn render_llms_txt() -> String {
 /// the binary, so release pipelines must pin `version` as well.
 const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
      action code follows `main`, and the binary follows the newest release, \
-     prereleases included. Pinning the action to a commit SHA does *not* pin the \
-     binary — `version` still defaults to `latest`. In any job that holds publish \
-     credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
-     and `with: version: <tag>`.\n\n";
+     prereleases included. Pinning the action to a tag or commit SHA does *not* pin \
+     the binary — `version` still defaults to `latest` (the action warns about this). \
+     In any job that holds publish credentials, pin the action and set \
+     `version: action-ref`: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+     with `with: version: action-ref` installs the release tagged at that commit (or \
+     the `@vX.Y.Z` tag), and fails for a branch ref or an untagged commit. An explicit \
+     `version: <tag>` works too. A future major release will make `action-ref` the \
+     default.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`

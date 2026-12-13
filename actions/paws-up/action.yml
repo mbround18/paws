@@ -16,11 +16,14 @@ branding:
 inputs:
   version:
     description: >-
-      paws version to install, e.g. "v0.0.1-prerelease.1". Defaults to the
-      most recent GitHub Release (prereleases included — this is meant for
-      fast dogfooding iteration, not just stable pins). Pinning this action
-      to a commit does not pin the binary; release pipelines should set
-      this to an explicit tag as well.
+      paws version to install: a release tag (e.g. "v0.0.1-prerelease.1"),
+      "latest" (the default: the most recent GitHub Release, prereleases
+      included), or "action-ref" (the release matching the ref this action
+      is pinned to - the tag for `@vX.Y.Z`, or the highest v* tag on the
+      commit for `@<sha>`; a branch ref such as `@main` fails). With the
+      default, pinning this action does not pin the binary, and a warning
+      says so; release pipelines should set "action-ref" or an explicit
+      tag. A future major release will make "action-ref" the default.
     required: false
     default: "latest"
   git-ref:
@@ -57,6 +60,10 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_GIT_REF: ${{ inputs.git-ref }}
         GH_TOKEN: ${{ inputs.github-token }}
+        # Only reliable through env: in a composite action (empty inside
+        # run:, actions/runner#2473). Read by resolve-version.sh.
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
       run: |
         set -euo pipefail
 
@@ -134,7 +141,9 @@ runs:
           curl -fsSL --retry 4 --retry-delay 3 -o "$tmp_dir/$archive" "$url"
         }
 
-        version="$INPUT_VERSION"
+        # Maps `action-ref` to a tag (or fails), warns when `latest` is used
+        # with a pinned action ref, and passes anything else through.
+        version="$(bash "$GITHUB_ACTION_PATH/resolve-version.sh")"
         if [ "$version" = "latest" ]; then
           # Retried like the archive download - a transient GitHub API blip
           # here shouldn't fail an install that would otherwise succeed on

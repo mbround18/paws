@@ -88,20 +88,25 @@ most subcommands need both:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Pin a specific release, e.g. `v0.0.1-prerelease.18`, instead of tracking the newest one. |
+| `version` | `latest` | Pin a specific release, e.g. `v0.0.1-prerelease.18`, or `action-ref` to install the release matching the action's own pinned tag or SHA, instead of tracking the newest one. |
 | `github-token` | `${{ github.token }}` | Token used to query/download the release — override if the default token's rate limit is a problem. |
 | `install-dagger` | `true` | Set to `false` to skip `paws init` (e.g. a self-hosted runner that already has `dagger` on `PATH`). |
 
 **Pinning in release pipelines.** `@main` follows this repo's `main` branch, and `version: latest`
 follows the newest release, prereleases included. Pinning only the action (`@<sha>`) still
-downloads the latest binary. In any job that holds publish credentials (registry tokens, a
-`contents: write` token), pin both:
+downloads the latest binary (the action warns about this). In any job that holds publish
+credentials (registry tokens, a `contents: write` token), pin the action and make the binary
+follow it:
 
 ```yaml
 - uses: mbround18/paws/actions/paws-up@<commit-sha> # v0.0.1-prerelease.56
   with:
-    version: v0.0.1-prerelease.56
+    version: action-ref # the release tagged at that commit; or an explicit tag
 ```
+
+`action-ref` fails on a branch ref such as `@main`, and on a commit with no release tag. A future
+major release will make it the default; see
+[`actions/paws-up/README.md`](actions/paws-up/README.md#pinning-in-release-pipelines).
 
 Pin the install script the same way: fetch it from a tag rather than `main`, and set `PAWS_VERSION`.
 
