@@ -1898,10 +1898,14 @@ pub async fn run_init(_args: InitArgs) -> anyhow::Result<()> {
         .context("failed to install the dagger CLI")?;
     match pinned {
         Some(version) => println!(
-            "dagger CLI {version} installed to {} (pinned by paws.toml)",
+            "dagger CLI {version} installed to {} (pinned by paws.toml, checksum verified)",
             install_dir.display()
         ),
-        None => println!("dagger CLI installed to {}", install_dir.display()),
+        None => println!(
+            "dagger CLI {} installed to {} (checksum verified)",
+            paws_dagger::DEFAULT_DAGGER_VERSION,
+            install_dir.display()
+        ),
     }
 
     // Prepend to this process's own PATH so the sanity check below

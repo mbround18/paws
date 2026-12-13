@@ -264,8 +264,11 @@ jobs:
       - name: Build paws
         run: cargo build -p paws-cli
 
+      # `paws init` installs the pinned dagger release after checking it
+      # against that release's checksums.txt (security review S-11), the
+      # same path `actions/paws-up` and a laptop use.
       - name: Install dagger CLI
-        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+        run: target/debug/paws init
 
       # Each leg lives in scripts/ci-e2e.sh so `make ci-e2e` runs exactly
       # these locally; the per-leg steps keep the names in the checks UI.
@@ -342,8 +345,11 @@ jobs:
       - name: Build paws
         run: cargo build -p paws-cli
 
+      # `paws init` installs the pinned dagger release after checking it
+      # against that release's checksums.txt (security review S-11), the
+      # same path `actions/paws-up` and a laptop use.
       - name: Install dagger CLI
-        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+        run: target/debug/paws init
 
       - name: paws ci --toolchain ${{ matrix.toolchain }} (examples/${{ matrix.fixture }})
         working-directory: examples/${{ matrix.fixture }}

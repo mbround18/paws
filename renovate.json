@@ -193,6 +193,19 @@
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "helm/helm"
+    },
+    {
+      "customType": "regex",
+      "description": "paws init installs dagger from its GitHub release at crates/paws-dagger/src/lib.rs's DEFAULT_DAGGER_VERSION, checked against that release's checksums.txt (security review S-11 replaced the unpinned dl.dagger.io install.sh). The checksum is fetched per release, so a bump PR is just this constant. Not automerged: it is a 0.x version, so the minor/patch automerge rule's `!/^0/` already excludes it.",
+      "managerFilePatterns": [
+        "/^crates/paws-dagger/src/lib\\.rs$/"
+      ],
+      "matchStrings": [
+        "pub const DEFAULT_DAGGER_VERSION: &str = \"(?<currentValue>v[0-9.]+)\";"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "dagger/dagger",
+      "extractVersionTemplate": "^(?<version>v[0-9.]+)$"
     }
   ]
 }
