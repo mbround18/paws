@@ -8,6 +8,9 @@ use anyhow::{Context, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+pub mod build_secret;
+pub use build_secret::BuildSecret;
+
 /// Attempt count and backoff (3s/6s/12s between attempts, ~21s worst case)
 /// shared by every retry loop in this crate — matches
 /// [`remote_image_exists_with_retry`]'s already-tuned values.
@@ -231,12 +234,15 @@ async fn ensure_engine_started() -> Result<String> {
     if let Some(name) = find_engine_container().await? {
         return Ok(name);
     }
-    core_once(&[
-        "container".into(),
-        "from".into(),
-        "--address=alpine:3.20".into(),
-        "platform".into(),
-    ])
+    core_once(
+        &[
+            "container".into(),
+            "from".into(),
+            "--address=alpine:3.20".into(),
+            "platform".into(),
+        ],
+        &[],
+    )
     .await
     .context("failed to start the Dagger engine for cache restore")?;
     find_engine_container()
@@ -1291,12 +1297,15 @@ pub async fn remote_image_exists(image: &str) -> bool {
     // entry point for this check, with its own backoff tuned for
     // existence-checking specifically — going through `core`'s retry too
     // would nest two 4-attempt loops for the same transient failure.
-    core_once(&[
-        "container".into(),
-        "from".into(),
-        format!("--address={image}"),
-        "platform".into(),
-    ])
+    core_once(
+        &[
+            "container".into(),
+            "from".into(),
+            format!("--address={image}"),
+            "platform".into(),
+        ],
+        &[],
+    )
     .await
     .is_ok()
 }
@@ -1362,16 +1371,36 @@ fn redacted_args(args: &[String]) -> String {
         .join(" ")
 }
 
-async fn core_once(args: &[String]) -> Result<String> {
+/// The argv `dagger` is spawned with for the chain `args`: `core
+/// --progress=plain <args>`, or, when `secrets` is non-empty, the same
+/// chain as a dagger shell script (see [`build_secret`]) behind
+/// `--progress=plain -c`. Either way it carries secret *names* only.
+///
+/// # Errors
+/// When `secrets` is non-empty and `args` has no single `docker-build`.
+pub fn dagger_argv(args: &[String], secrets: &[BuildSecret]) -> Result<Vec<String>> {
+    if secrets.is_empty() {
+        return Ok(["core", "--progress=plain"]
+            .into_iter()
+            .map(String::from)
+            .chain(args.iter().cloned())
+            .collect());
+    }
+    Ok(vec![
+        "--progress=plain".to_string(),
+        "-c".to_string(),
+        build_secret::shell_script(args, secrets)?,
+    ])
+}
+
+async fn core_once(args: &[String], secrets: &[BuildSecret]) -> Result<String> {
     // Plain progress, even though nobody watches it: dagger's default
     // non-TTY summary says only `! exit code: 1` for a failed step, so a
     // `paws ci --silent` that failed in `vitest` after a 20-minute build
     // gave no hint which test. The plain log carries each step's output,
     // and `failed_step_output` picks the failed step's lines back out.
     let output = Command::new("dagger")
-        .arg("core")
-        .arg("--progress=plain")
-        .args(args)
+        .args(dagger_argv(args, secrets)?)
         .output()
         .await
         .context("failed to spawn `dagger` CLI - is it installed and on PATH?")?;
@@ -1491,8 +1520,21 @@ fn dagger_error_line(plain_log: &str) -> Option<&str> {
 /// signatures, so a real build/test/lint failure still fails on the first
 /// attempt instead of burning ~21s).
 pub async fn core(args: &[String]) -> Result<String> {
+    core_with_build_secrets(args, &[]).await
+}
+
+/// [`core`] for a `docker-build` chain that mounts Dockerfile build
+/// secrets (`RUN --mount=type=secret,id=ID`). Each secret's variable must
+/// be set in this process's environment; its value reaches the engine
+/// through dagger's own environment, never an argv (see [`build_secret`]).
+/// With no secrets this is exactly [`core`].
+///
+/// # Errors
+/// When a secret's variable is unset or empty, or the pipeline fails.
+pub async fn core_with_build_secrets(args: &[String], secrets: &[BuildSecret]) -> Result<String> {
+    build_secret::check_present(secrets, |name| std::env::var(name).ok())?;
     for attempt in 1..=RETRY_ATTEMPTS {
-        match core_once(args).await {
+        match core_once(args, secrets).await {
             Ok(stdout) => return Ok(stdout),
             Err(err)
                 if attempt < RETRY_ATTEMPTS && is_transient_registry_error(&err.to_string()) =>
@@ -1538,11 +1580,9 @@ pub async fn core(args: &[String]) -> Result<String> {
 /// just tapped for a copy. stdout stays directly inherited: `dagger`'s own
 /// `--progress=plain` output and error text land on stderr, and nothing
 /// here needs to inspect stdout.
-async fn core_streaming_once(args: &[String]) -> Result<(bool, String)> {
+async fn core_streaming_once(args: &[String], secrets: &[BuildSecret]) -> Result<(bool, String)> {
     let mut child = Command::new("dagger")
-        .arg("core")
-        .arg("--progress=plain")
-        .args(args)
+        .args(dagger_argv(args, secrets)?)
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
         .spawn()
@@ -1571,8 +1611,21 @@ async fn core_streaming_once(args: &[String]) -> Result<(bool, String)> {
 }
 
 pub async fn core_streaming(args: &[String]) -> Result<()> {
+    core_streaming_with_build_secrets(args, &[]).await
+}
+
+/// [`core_streaming`] with Dockerfile build secrets; see
+/// [`core_with_build_secrets`].
+///
+/// # Errors
+/// When a secret's variable is unset or empty, or the pipeline fails.
+pub async fn core_streaming_with_build_secrets(
+    args: &[String],
+    secrets: &[BuildSecret],
+) -> Result<()> {
+    build_secret::check_present(secrets, |name| std::env::var(name).ok())?;
     for attempt in 1..=RETRY_ATTEMPTS {
-        let (success, captured_stderr) = core_streaming_once(args).await?;
+        let (success, captured_stderr) = core_streaming_once(args, secrets).await?;
         if success {
             return Ok(());
         }
@@ -1625,6 +1678,47 @@ mod tests {
         for secret in ["ghs_secret", "hunter2", "abc"] {
             assert!(!joined.contains(secret), "{secret} leaked");
         }
+    }
+
+    #[test]
+    fn build_secret_argv_holds_names_and_never_values() {
+        let chain: Vec<String> = [
+            "host",
+            "directory",
+            "--path=.",
+            "docker-build",
+            "--dockerfile=./Dockerfile",
+            "sync",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let value = "probe-value-that-must-not-leak";
+        let secrets = [BuildSecret::parse("probe=env:PAWS_TEST_BUILD_SECRET").unwrap()];
+        // The value is in the environment, exactly as it is at run time, and
+        // still nowhere in what `dagger` is spawned with.
+        let present = |name: &str| (name == "PAWS_TEST_BUILD_SECRET").then(|| value.to_string());
+        build_secret::check_present(&secrets, present).unwrap();
+
+        let spawned = dagger_argv(&chain, &secrets).unwrap();
+        assert_eq!(spawned[..2], ["--progress=plain", "-c"]);
+        assert!(
+            spawned.iter().all(|arg| !arg.contains(value)),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned[2].contains("--secrets $(set-secret probe \"$PAWS_TEST_BUILD_SECRET\")"),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned[2].contains("--build-args="),
+            "no secret travels as a build arg"
+        );
+
+        // No secrets: the `dagger core` argv, unchanged.
+        let plain = dagger_argv(&chain, &[]).unwrap();
+        assert_eq!(plain[..2], ["core", "--progress=plain"]);
+        assert_eq!(plain[2..], chain[..]);
     }
 
     #[test]

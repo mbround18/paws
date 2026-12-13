@@ -90,6 +90,21 @@ fn refuse_host_env(env: &[String]) -> Result<(), McpError> {
         })
 }
 
+/// Over MCP, `--build-secret` is refused outright: every one copies a host
+/// variable into a build the caller's Dockerfile controls, the same leak
+/// [`refuse_host_env`] closes for `--env`.
+fn refuse_build_secrets(secrets: &[String]) -> Result<(), McpError> {
+    secrets.first().map_or(Ok(()), |entry| {
+        Err(McpError::invalid_params(
+            format!(
+                "--build-secret {entry:?}: refused over MCP, since it passes a host variable \
+                 into the build. Use the `paws` CLI for build secrets."
+            ),
+            None,
+        ))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct PawsMcpServer {
     tool_router: ToolRouter<Self>,
@@ -172,6 +187,7 @@ impl PawsMcpServer {
             ("--context", args.context.as_deref()),
             ("--dockerfile", args.dockerfile.as_deref()),
         ])?;
+        refuse_build_secrets(&args.build_secrets)?;
         let (outcome, captured) = capture_output(|| paws_cli_core::run_docker(args)).await;
         tool_result(outcome, captured)
     }
@@ -414,6 +430,13 @@ mod tests {
         let message = err.message.to_string();
         assert!(message.contains("GH_APP_PRIVATE_KEY"), "{message}");
         assert!(message.contains("NAME=value literals only"), "{message}");
+    }
+
+    #[test]
+    fn refuse_build_secrets_refuses_any_entry() {
+        assert!(refuse_build_secrets(&[]).is_ok());
+        let err = refuse_build_secrets(&["probe=env:GH_APP_PRIVATE_KEY".into()]).unwrap_err();
+        assert!(err.message.contains("refused over MCP"), "{}", err.message);
     }
 
     #[test]

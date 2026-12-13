@@ -220,6 +220,12 @@ paws docker --image you/app \
   --label org.opencontainers.image.revision="$GITHUB_SHA" \
   --build-arg GITHUB_SHA="$GITHUB_SHA"
 
+# Pass a credential to the build as a secret, not a build arg (build args land
+# in the image history). Read it in the Dockerfile with
+#   RUN --mount=type=secret,id=npm_token NPM_TOKEN="$(cat /run/secrets/npm_token)" npm ci
+# Only the variable's name is passed to Dagger; $NPM_TOKEN must be set.
+paws docker --image you/app --build-secret npm_token=env:NPM_TOKEN
+
 # Build several images out of one Dockerfile in a single run - one --image
 # per --target, in order. They build against one engine, so whatever the
 # stages share (a builder stage, the compile inside it) is built once for
