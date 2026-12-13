@@ -3008,21 +3008,36 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
     };
     let token = paws_environment::mint_github_app_installation_token(&creds, owner, repo).await?;
 
-    eprintln!("auth: minted a GitHub App installation token for {owner}/{repo}");
     let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
-    print!("{}", token_stdout(&token, in_actions));
+    let output = token_output(&token, in_actions);
+    // The mask goes out before the token, on stderr: the Actions runner reads
+    // workflow commands there too, and stdout must stay exactly the token so
+    // `TOKEN=$(paws auth github-app)` captures nothing else.
+    eprint!("{}", output.stderr);
+    eprintln!("auth: minted a GitHub App installation token for {owner}/{repo}");
+    print!("{}", output.stdout);
 
     Ok(())
 }
 
-/// What `paws auth github-app` prints. In GitHub Actions the token is masked
-/// first: Actions only masks tokens it issued itself, so a call whose stdout
-/// is not captured would otherwise print an App token into the log.
-fn token_stdout(token: &str, in_actions: bool) -> String {
-    if in_actions {
-        format!("::add-mask::{token}\n{token}\n")
-    } else {
-        format!("{token}\n")
+/// What `paws auth github-app` writes to each stream.
+struct TokenOutput {
+    /// Exactly the token and a newline, so `$(...)` captures only the token.
+    stdout: String,
+    /// In GitHub Actions, an `::add-mask::` command for the token. Actions
+    /// only masks tokens it issued itself, so without it a call whose stdout
+    /// is not captured would print an App token into the log.
+    stderr: String,
+}
+
+fn token_output(token: &str, in_actions: bool) -> TokenOutput {
+    TokenOutput {
+        stdout: format!("{token}\n"),
+        stderr: if in_actions {
+            format!("::add-mask::{token}\n")
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -3042,12 +3057,14 @@ mod tests {
     }
 
     #[test]
-    fn a_minted_token_is_masked_before_it_is_printed_in_github_actions() {
-        assert_eq!(
-            token_stdout("ghs_abc", true),
-            "::add-mask::ghs_abc\nghs_abc\n"
-        );
-        assert_eq!(token_stdout("ghs_abc", false), "ghs_abc\n");
+    fn a_minted_token_is_masked_on_stderr_and_stdout_is_only_the_token() {
+        let in_actions = token_output("ghs_abc", true);
+        assert_eq!(in_actions.stdout, "ghs_abc\n");
+        assert_eq!(in_actions.stderr, "::add-mask::ghs_abc\n");
+
+        let local = token_output("ghs_abc", false);
+        assert_eq!(local.stdout, "ghs_abc\n");
+        assert_eq!(local.stderr, "");
     }
 
     /// Every `CiArgs` field off, for the rejection tests below to override.

@@ -289,9 +289,25 @@ pub enum EnvVar {
 /// would turn a plain knob like `CI=true` or `RUSTFLAGS` into `***` in
 /// `paws run`'s stdout and stop a changed value from invalidating the cache.
 pub fn is_credential_name(name: &str) -> bool {
-    const MARKERS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+    const MARKERS: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "KEY",
+        "CREDENTIAL",
+        "DSN",
+        "AUTH",
+        "COOKIE",
+        "SESSION",
+        "PRIVATE",
+    ];
     let upper = name.to_ascii_uppercase();
-    upper.starts_with("GH_APP_") || MARKERS.iter().any(|marker| upper.contains(marker))
+    upper.starts_with("GH_APP_")
+        || upper == "PAT"
+        || upper.ends_with("_PAT")
+        || upper.starts_with("PAT_")
+        || MARKERS.iter().any(|marker| upper.contains(marker))
 }
 
 /// Parses one `--env` entry. `NAME=value` sets a value; a bare `NAME` passes
@@ -585,6 +601,35 @@ mod tests {
         );
         assert!(parse_env("1BAD=x", host).is_err());
         assert!(parse_env("=x", host).is_err());
+    }
+
+    #[test]
+    fn credential_names_cover_pats_dsns_and_auth_headers() {
+        for name in [
+            "GITHUB_TOKEN",
+            "GITHUB_PAT",
+            "PAT",
+            "SENTRY_DSN",
+            "NPM_AUTH",
+            "AWS_SECRET_ACCESS_KEY",
+            "GH_APP_CLIENT_ID",
+            "SESSION_COOKIE",
+        ] {
+            assert!(is_credential_name(name), "{name} should be a credential");
+        }
+        for name in [
+            "CI",
+            "RUSTFLAGS",
+            "CARGO_BUILD_JOBS",
+            "PATH",
+            "NODE_ENV",
+            "PATCH_LEVEL",
+        ] {
+            assert!(
+                !is_credential_name(name),
+                "{name} should not be a credential"
+            );
+        }
     }
 
     #[test]
