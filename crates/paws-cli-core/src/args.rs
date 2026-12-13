@@ -220,10 +220,34 @@ pub struct McpSetupArgs {
     #[arg(long)]
     #[serde(default)]
     pub client: Option<String>,
+    /// Write `--no-publish` into the generated server entry, so the server
+    /// never publishes, pushes or mutates anything (see `paws mcp serve
+    /// --no-publish`). Off by default, which leaves today's behaviour.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_publish: bool,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-pub struct McpServeArgs {}
+pub struct McpServeArgs {
+    /// Let publishing tools (release, docker, semver, assign, helm, docs,
+    /// ci --publish-artifacts) publish, but only to this checkout's own
+    /// repository: $`GITHUB_REPOSITORY`, else the cwd's `origin` remote. A
+    /// call naming any other `repository` is refused. Also set by
+    /// $`PAWS_MCP_PUBLISH=allow`.
+    #[arg(long, conflicts_with = "no_publish")]
+    #[serde(default)]
+    pub allow_publish: bool,
+    /// Never publish, push or mutate anything: release builds without
+    /// uploading, docker never pushes, assign and semver only report, and
+    /// helm --publish, docs --provider and ci --publish-artifacts are
+    /// refused. Also set by $`PAWS_MCP_PUBLISH=deny`. With neither flag the
+    /// server publishes as before and warns that a future major release will
+    /// default to --no-publish.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_publish: bool,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum LlmsCommand {
@@ -694,6 +718,13 @@ pub struct DockerArgs {
     #[arg(long)]
     #[serde(default)]
     pub tag_schedule: bool,
+    /// Never push, whatever `--push`, the branch, the event or a canary
+    /// label would decide. Not a CLI flag and not in the MCP schema: `paws
+    /// mcp serve --no-publish` sets it.
+    #[arg(skip)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub never_push: bool,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
