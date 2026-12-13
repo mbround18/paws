@@ -192,10 +192,14 @@ Model Context Protocol integration: expose every `paws` subcommand as an MCP too
 Write/merge an MCP client config so `paws mcp serve` is discoverable
 
 - `--client` — Which MCP client config to write/merge into: "claude-code" (default, project-local `.mcp.json`) or "claude-desktop" (global, platform-specific `claude_desktop_config.json`)
+- `--no-publish` — Write `--no-publish` into the generated server entry, so the server never publishes, pushes or mutates anything (see `paws mcp serve --no-publish`). Off by default, which leaves today's behaviour
 
 ## paws mcp serve
 
 Run the MCP server (stdio transport). Exposes every `paws` subcommand as an MCP tool by calling this crate's `run_*` functions directly
+
+- `--allow-publish` — Let publishing tools (release, docker, semver, assign, helm, docs, ci --publish-artifacts) publish, but only to this checkout's own repository: $`GITHUB_REPOSITORY`, else the cwd's `origin` remote. A call naming any other `repository` is refused. Also set by $`PAWS_MCP_PUBLISH=allow`
+- `--no-publish` — Never publish, push or mutate anything: release builds without uploading, docker never pushes, assign and semver only report, and helm --publish, docs --provider and ci --publish-artifacts are refused. Also set by $`PAWS_MCP_PUBLISH=deny`. With neither flag the server publishes as before and warns that a future major release will default to --no-publish
 
 ## paws llms
 
