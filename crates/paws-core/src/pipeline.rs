@@ -279,10 +279,19 @@ impl Pipeline {
     /// `with-secret-variable --name=<name> --secret=env:<name>` — passes a
     /// credential in from the host environment without it appearing in the
     /// build log or the image layers.
-    pub fn secret_env(mut self, name: &str) -> Self {
+    pub fn secret_env(self, name: &str) -> Self {
+        self.secret_env_as(name, name)
+    }
+
+    /// `with-secret-variable --name=<name> --secret=env:<host_env>` — like
+    /// [`Pipeline::secret_env`], for when the container must see the
+    /// credential under a different name than the host variable it comes
+    /// from (a feature-specific host variable mapped onto the name the tool
+    /// inside reads).
+    pub fn secret_env_as(mut self, name: &str, host_env: &str) -> Self {
         self.args.push("with-secret-variable".into());
         self.args.push(format!("--name={name}"));
-        self.args.push(format!("--secret=env:{name}"));
+        self.args.push(format!("--secret=env:{host_env}"));
         self
     }
 
@@ -498,6 +507,19 @@ mod tests {
             args.iter().all(|a| !a.contains("secret-value")),
             "only the variable name travels in the args"
         );
+    }
+
+    #[test]
+    fn secret_env_as_maps_a_host_variable_onto_another_container_name() {
+        let args = Pipeline::from_image("rust:1-bookworm")
+            .secret_env_as("AWS_ACCESS_KEY_ID", "SCCACHE_AWS_ACCESS_KEY_ID")
+            .stdout();
+        let i = args
+            .iter()
+            .position(|a| a == "with-secret-variable")
+            .unwrap();
+        assert_eq!(args[i + 1], "--name=AWS_ACCESS_KEY_ID");
+        assert_eq!(args[i + 2], "--secret=env:SCCACHE_AWS_ACCESS_KEY_ID");
     }
 
     #[test]

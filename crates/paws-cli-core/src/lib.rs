@@ -406,6 +406,7 @@ fn check_ci_flag_scopes(
     toolchain: Option<Toolchain>,
     targets: &[String],
     coverage: bool,
+    no_sccache: bool,
     publish_artifacts: bool,
     cargo: &paws_rust::CargoOptions,
     container_flags: &ContainerFlags,
@@ -415,6 +416,9 @@ fn check_ci_flag_scopes(
     }
     if coverage && toolchain != Some(Toolchain::Rust) {
         anyhow::bail!("--coverage is only valid with --toolchain rust");
+    }
+    if no_sccache && toolchain != Some(Toolchain::Rust) {
+        anyhow::bail!("--no-sccache is only valid with --toolchain rust");
     }
     if publish_artifacts && toolchain != Some(Toolchain::Esp32) {
         anyhow::bail!("--publish-artifacts is only valid with --toolchain esp32");
@@ -437,6 +441,9 @@ fn check_ci_flag_scopes(
     Ok(())
 }
 
+// One flat dispatch over every `paws ci` flag; splitting it would only move
+// the destructuring somewhere else.
+#[allow(clippy::too_many_lines)]
 async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
     let CiArgs {
         source,
@@ -456,6 +463,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         cache,
         exclude,
         export,
+        no_sccache,
     } = args;
 
     let cargo = paws_rust::CargoOptions {
@@ -475,6 +483,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
         toolchain,
         &targets,
         coverage,
+        no_sccache,
         publish_artifacts,
         &cargo,
         &container_flags,
@@ -535,6 +544,7 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
                 &source_dir,
                 silent,
                 coverage,
+                no_sccache,
                 image.as_deref(),
                 &cargo,
                 container_flags,
@@ -712,6 +722,7 @@ async fn ci_rust(
     source_dir: &std::path::Path,
     silent: bool,
     coverage: bool,
+    no_sccache: bool,
     image: Option<&str>,
     cargo: &paws_rust::CargoOptions,
     container_flags: ContainerFlags,
@@ -743,6 +754,19 @@ async fn ci_rust(
     if let Some(export) = &container.export {
         println!("ci: exporting {} to {}", export.path, export.destination);
     }
+    // Runtime-driven: the host environment decides, `--no-sccache` vetoes.
+    // `paws release` never goes through here, so release binaries are never
+    // built from cached objects.
+    let sccache = match paws_rust::Sccache::from_env(no_sccache) {
+        Ok(sccache) => {
+            println!("ci: sccache on (S3 bucket from SCCACHE_BUCKET)");
+            Some(sccache)
+        }
+        Err(disabled) => {
+            println!("ci: sccache {disabled}");
+            None
+        }
+    };
     let args = paws_rust::dagger_pipeline_args(
         &dir.to_string_lossy(),
         is_wasm,
@@ -750,6 +774,7 @@ async fn ci_rust(
         image.unwrap_or(paws_rust::BASE_IMAGE),
         cargo,
         &container,
+        sccache.as_ref(),
     )?;
     run_dagger_core(&args, silent).await?;
     println!("ci: rust build/test succeeded");
@@ -3199,6 +3224,7 @@ mod tests {
             cache: vec![],
             exclude: vec![],
             export: None,
+            no_sccache: false,
         }
     }
 
