@@ -1349,7 +1349,10 @@ async fn run_docker_pipeline(
             default_branch: default_branch.clone(),
             pr_labels: labels.clone(),
         },
-    );
+        // Compose interpolates build args against the process environment.
+        &|name: &str| std::env::var(name).ok(),
+    )
+    .context("resolving compose build args")?;
 
     if never_push && facts.push {
         println!("docker: pushing is disabled for this run; building only");

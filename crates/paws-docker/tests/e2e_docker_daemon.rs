@@ -48,7 +48,11 @@ fn no_compose_fixture_builds_with_real_docker() {
             default_branch: "main".to_string(),
             pr_labels: vec![],
         },
-    );
+        // No real environment: the fixture's `${ALPINE_VERSION:-3.20}` must
+        // resolve to its default.
+        &|_: &str| None,
+    )
+    .expect("compose build args interpolate");
 
     let status = Command::new("docker")
         .arg("build")
@@ -91,7 +95,11 @@ fn compose_fixture_resolved_service_builds_with_real_docker() {
             default_branch: "main".to_string(),
             pr_labels: vec![],
         },
-    );
+        // No real environment: the fixture's `${ALPINE_VERSION:-3.20}` must
+        // resolve to its default.
+        &|_: &str| None,
+    )
+    .expect("compose build args interpolate");
 
     assert_eq!(facts.target, "runtime");
 
@@ -112,6 +120,24 @@ fn compose_fixture_resolved_service_builds_with_real_docker() {
     assert!(
         status.success(),
         "docker build failed for the compose-resolved fixture"
+    );
+
+    // The interpolated `ALPINE_VERSION` reached the Dockerfile's `FROM`.
+    let release = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "cat",
+            "paws-e2e-compose-fixture:test",
+            "/etc/alpine-release",
+        ])
+        .output()
+        .expect("failed to spawn docker run");
+    let release = String::from_utf8_lossy(&release.stdout);
+    assert!(
+        release.starts_with("3.20."),
+        "expected an alpine 3.20 base, got {release:?}"
     );
 
     let _ = Command::new("docker")
