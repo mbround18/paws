@@ -1904,10 +1904,14 @@ pub async fn run_init(_args: InitArgs) -> anyhow::Result<()> {
         .context("failed to install the dagger CLI")?;
     match pinned {
         Some(version) => println!(
-            "dagger CLI {version} installed to {} (pinned by paws.toml)",
+            "dagger CLI {version} installed to {} (pinned by paws.toml, checksum verified)",
             install_dir.display()
         ),
-        None => println!("dagger CLI installed to {}", install_dir.display()),
+        None => println!(
+            "dagger CLI {} installed to {} (checksum verified)",
+            paws_dagger::DEFAULT_DAGGER_VERSION,
+            install_dir.display()
+        ),
     }
 
     // Prepend to this process's own PATH so the sanity check below
@@ -2072,6 +2076,7 @@ pub async fn run_docs(args: DocsArgs) -> anyhow::Result<()> {
             .context("paws docs --provider needs $GITHUB_REPOSITORY (or --repository)")?;
         (ctx.owner, ctx.repo, ctx.token)
     };
+    let branch = resolve_docs_branch(branch, &targets);
     let client = std::sync::Arc::new(GitHubReleaseClient::new(owner, repo, token));
     let mut outcomes = dispatch_publish_targets(client, docs_dir, branch, targets).await;
     outcomes.sort_by_key(|o| o.target.as_str());
@@ -2104,6 +2109,22 @@ pub async fn run_docs(args: DocsArgs) -> anyhow::Result<()> {
         anyhow::bail!("docs: --provider failed for: {}", failures.join("; "));
     }
     Ok(())
+}
+
+/// Applies `paws docs`' `--branch` default in one place: an explicit
+/// `--branch` is used as given; otherwise [`paws_docs::DEFAULT_PAGES_BRANCH`],
+/// with a deprecation warning on stderr (a `::warning::` annotation under
+/// GitHub Actions) when `github-pages` is among the targets — the default
+/// changes to `gh-pages` in a future major release (docs/security/2026-12-review.md, S-9).
+fn resolve_docs_branch(branch: Option<String>, targets: &[paws_docs::PublishTarget]) -> String {
+    if let Some(branch) = branch {
+        return branch;
+    }
+    if targets.contains(&paws_docs::PublishTarget::GitHubPages) {
+        let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+        eprintln!("{}", paws_docs::implicit_pages_branch_warning(in_actions));
+    }
+    paws_docs::DEFAULT_PAGES_BRANCH.to_string()
 }
 
 /// Runs every named `--provider` target concurrently against the same
@@ -3005,13 +3026,16 @@ pub fn render_llms_txt() -> String {
 }
 
 /// The llms.txt note on pinning `paws-up`: pinning the action does not pin
-/// the binary, so release pipelines must pin `version` as well.
+/// the binary, so release pipelines must pin `version` as well, and can opt
+/// into checking its attestation with `verify`.
 const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
      action code follows `main`, and the binary follows the newest release, \
      prereleases included. Pinning the action to a commit SHA does *not* pin the \
      binary — `version` still defaults to `latest`. In any job that holds publish \
      credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
-     and `with: version: <tag>`.\n\n";
+     and `with: version: <tag>`. Add `verify: \"true\"` to check the archive's \
+     build-provenance attestation (`gh attestation verify`) before it is unzipped; \
+     releases without an attestation fail the step.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
@@ -3407,7 +3431,7 @@ mod tests {
         let args = DocsArgs {
             provider: vec![],
             repository: None,
-            branch: field_defaults::main_branch(),
+            branch: None,
         };
         run_docs(args).await.unwrap();
     }
@@ -3420,7 +3444,7 @@ mod tests {
         let args = DocsArgs {
             provider: vec!["azure-static-web-apps".to_string()],
             repository: Some("octo/repo".to_string()),
-            branch: field_defaults::main_branch(),
+            branch: None,
         };
         let err = run_docs(args).await.unwrap_err();
         let message = err.to_string();
@@ -4016,6 +4040,28 @@ mod tests {
             serde_json::from_str(r#"{"target": "x86_64-unknown-linux-gnu"}"#).unwrap();
         assert!(!release.draft);
         assert!(release.command.is_none());
+    }
+
+    #[test]
+    fn docs_branch_stays_optional_and_round_trips_an_explicit_value() {
+        // MCP clients send the args struct as JSON: an omitted branch must
+        // still deserialize (to "not given", so the warning fires), and an
+        // explicit one — including the old default "main" — must survive.
+        let omitted: DocsArgs = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.branch, None);
+        let explicit: DocsArgs = serde_json::from_str(r#"{"branch": "main"}"#).unwrap();
+        assert_eq!(explicit.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn docs_branch_defaults_to_main_and_explicit_values_win() {
+        let pages = [paws_docs::PublishTarget::GitHubPages];
+        assert_eq!(resolve_docs_branch(None, &pages), "main");
+        assert_eq!(resolve_docs_branch(None, &[]), "main");
+        assert_eq!(
+            resolve_docs_branch(Some("gh-pages".to_string()), &pages),
+            "gh-pages"
+        );
     }
 
     #[test]

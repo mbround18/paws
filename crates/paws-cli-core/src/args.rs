@@ -914,10 +914,12 @@ pub struct DocsArgs {
     #[serde(default)]
     pub repository: Option<String>,
     /// Branch to publish to (the "github-pages" provider only). Only used
-    /// when --provider includes "github-pages".
-    #[arg(long, default_value = "main")]
-    #[serde(default = "field_defaults::main_branch")]
-    pub branch: String,
+    /// when --provider includes "github-pages". Defaults to "main" — the
+    /// default becomes "gh-pages" in a future major release, so omitting it
+    /// prints a warning; pass it explicitly to silence that.
+    #[arg(long)]
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]

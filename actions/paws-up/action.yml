@@ -42,6 +42,17 @@ inputs:
       already has it (e.g. a self-hosted runner with dagger pre-installed).
     required: false
     default: "true"
+  verify:
+    description: >-
+      Set to "true" to check the downloaded archive's build-provenance
+      attestation with `gh attestation verify --repo mbround18/paws`
+      before unzipping it, and fail the step if the check fails. Releases
+      published before attestations were added have none, so with this on,
+      an unattested release fails the install instead of being used, even
+      when `version: latest` fell back to an older release. Ignored with
+      `git-ref`, which builds from source rather than downloading.
+    required: false
+    default: "false"
 
 outputs:
   version:
@@ -56,6 +67,7 @@ runs:
       env:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_GIT_REF: ${{ inputs.git-ref }}
+        INPUT_VERIFY: ${{ inputs.verify }}
         GH_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
@@ -63,7 +75,15 @@ runs:
         install_dir="$HOME/.local/bin"
         mkdir -p "$install_dir"
 
+        case "$INPUT_VERIFY" in
+          true|false) ;;
+          *) echo "::error::verify must be \"true\" or \"false\", got \"$INPUT_VERIFY\""; exit 1 ;;
+        esac
+
         if [ -n "$INPUT_GIT_REF" ]; then
+          if [ "$INPUT_VERIFY" = "true" ]; then
+            echo "::warning::verify is ignored with git-ref: a source build has no release attestation to check"
+          fi
           # A full 40-character hex string is a commit; anything else is a
           # branch or tag name, which cargo resolves with --branch/--tag.
           if printf '%s' "$INPUT_GIT_REF" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -180,6 +200,25 @@ runs:
         echo "Resolved version: $version"
 
         archive="paws-${version#v}-${target}.zip"
+
+        # Opt-in provenance check, before anything from the archive is
+        # unpacked or run. Fails closed: an archive with no attestation
+        # (every release from before the release workflow's verify job
+        # started attesting) is rejected, never skipped, and the "latest"
+        # fallback above does not move on to yet another release here.
+        if [ "$INPUT_VERIFY" = "true" ]; then
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::verify is \"true\" but the gh CLI is not on PATH; it is needed to check the attestation"
+            exit 1
+          fi
+          echo "Verifying build provenance of $archive"
+          if ! gh attestation verify "$tmp_dir/$archive" --repo mbround18/paws \
+              --signer-workflow mbround18/paws/.github/workflows/release.yaml; then
+            echo "::error::Attestation check failed for $archive ($version). The archive has no valid build-provenance attestation from mbround18/paws: either it was modified, or $version predates attested releases. Refusing to install it, and not falling back to another release. Pin \`version\` to an attested release, or set verify to \"false\"."
+            exit 1
+          fi
+        fi
+
         unzip -o -j "$tmp_dir/$archive" -d "$install_dir"
         chmod +x "$install_dir/$exe_name"
 

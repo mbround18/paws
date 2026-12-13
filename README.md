@@ -91,6 +91,7 @@ most subcommands need both:
 | `version` | `latest` | Pin a specific release, e.g. `v0.0.1-prerelease.18`, instead of tracking the newest one. |
 | `github-token` | `${{ github.token }}` | Token used to query/download the release — override if the default token's rate limit is a problem. |
 | `install-dagger` | `true` | Set to `false` to skip `paws init` (e.g. a self-hosted runner that already has `dagger` on `PATH`). |
+| `verify` | `false` | Set to `true` to check the archive's build-provenance attestation with `gh attestation verify` before unzipping it. Releases without an attestation fail the step. |
 
 **Pinning in release pipelines.** `@main` follows this repo's `main` branch, and `version: latest`
 follows the newest release, prereleases included. Pinning only the action (`@<sha>`) still
@@ -104,6 +105,11 @@ downloads the latest binary. In any job that holds publish credentials (registry
 ```
 
 Pin the install script the same way: fetch it from a tag rather than `main`, and set `PAWS_VERSION`.
+
+To also check the binary's build-provenance attestation, set `verify: "true"` on `paws-up`, or
+`PAWS_VERIFY=1` for the install script (needs the `gh` CLI). Releases from before attestations were
+added have none and fail the check; see
+[`actions/paws-up`](actions/paws-up/README.md#verifying-the-binary).
 
 <details>
 <summary><strong>From source</strong> (only if you're building/modifying <code>paws</code> itself — see <a href="#contributing--development">Contributing / development</a>)</summary>
@@ -344,9 +350,10 @@ dagger = "0.18.10"    # what `paws init` installs
 semgrep = "1.99.0"    # scanner images `paws audit` runs
 ```
 
-Pinning `dagger` matters more than it looks: unpinned, `paws init` installs
-whatever the install script currently serves, so two runs weeks apart can leave
-different engines behind.
+Unpinned, `paws init` installs the dagger release this paws version was tested
+with. Either way it checks the download against that release's `checksums.txt`
+and refuses to install on a mismatch. Pin `dagger` here to keep the engine fixed
+across paws upgrades.
 
 `paws docker` and `paws helm` are stack-agnostic —
 they work from a `Dockerfile`/`docker-compose.yml` or a `charts/*/Chart.yaml` layout respectively,
