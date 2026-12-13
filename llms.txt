@@ -215,6 +215,7 @@ Mint a GitHub App installation access token and print it to stdout (nothing else
 - `--private-key` — The GitHub App's private key, PEM-encoded, given directly. Falls back to $`GH_APP_PRIVATE_KEY`. Mutually exclusive with --private-key-file in practice — if both are given, the file wins
 - `--private-key-file` — Path to a file containing the GitHub App's private key. Falls back to $`GH_APP_PRIVATE_KEY_FILE`
 - `--repository` — "owner/repo" the App is installed on. Falls back to $`GITHUB_REPOSITORY`
+- `--permission` — Narrow the token to these permissions, as NAME=LEVEL (e.g. `--permission contents=write --permission packages=write`). Repeatable. Without it the token carries the App's own permissions. Either way the token only covers --repository
 
 ## paws publish
 
