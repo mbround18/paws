@@ -288,10 +288,11 @@ impl PawsMcpServer {
         // here unread.
         let check = async {
             let login = paws_cli_core::resolve_github_app_login(args).await?;
-            paws_environment::mint_github_app_installation_token(
+            paws_environment::mint_github_app_installation_token_with(
                 &login.creds,
                 &login.owner,
                 &login.repo,
+                &login.permissions,
             )
             .await?;
             anyhow::Ok(format!("{}/{}", login.owner, login.repo))

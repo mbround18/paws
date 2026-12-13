@@ -92,6 +92,19 @@ most subcommands need both:
 | `github-token` | `${{ github.token }}` | Token used to query/download the release — override if the default token's rate limit is a problem. |
 | `install-dagger` | `true` | Set to `false` to skip `paws init` (e.g. a self-hosted runner that already has `dagger` on `PATH`). |
 
+**Pinning in release pipelines.** `@main` follows this repo's `main` branch, and `version: latest`
+follows the newest release, prereleases included. Pinning only the action (`@<sha>`) still
+downloads the latest binary. In any job that holds publish credentials (registry tokens, a
+`contents: write` token), pin both:
+
+```yaml
+- uses: mbround18/paws/actions/paws-up@<commit-sha> # v0.0.1-prerelease.56
+  with:
+    version: v0.0.1-prerelease.56
+```
+
+Pin the install script the same way: fetch it from a tag rather than `main`, and set `PAWS_VERSION`.
+
 <details>
 <summary><strong>From source</strong> (only if you're building/modifying <code>paws</code> itself — see <a href="#contributing--development">Contributing / development</a>)</summary>
 

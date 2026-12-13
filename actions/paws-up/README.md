@@ -15,6 +15,13 @@ directly, with no Docker-in-Docker nesting to work around.
 - run: paws ci --toolchain rust
 ```
 
+### Pinning in release pipelines
+
+`@main` tracks this repo's `main` branch, and `version: latest` tracks the newest release, prereleases
+included. **Pinning the action to a commit SHA does not pin the binary**: `version` still defaults to
+`latest`. In any job that holds publish credentials, pin both the action (`@<commit-sha> # <tag>`)
+and `version: <tag>`.
+
 ## Inputs
 
 | Input | Default | Description |
