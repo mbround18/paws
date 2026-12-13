@@ -148,6 +148,16 @@ project):
   restored by the prefix they share, so the cache follows the repository instead of
   freezing at whatever the first run ever stored.
 
+### Rust compiler cache (sccache)
+
+`paws ci --toolchain rust` can run cargo through [sccache](https://github.com/mozilla/sccache)
+backed by any S3-compatible bucket, so a fresh runner reuses compiled crates instead of
+rebuilding them. It is off unless the environment has `SCCACHE_BUCKET` **and**
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`; without them (a fork's pull request, say) the build
+is the ordinary uncached one. `--no-sccache` turns it off regardless, and `paws release` never
+uses it. Credentials reach the container only as Dagger secrets. Setup, including a read-only
+key for pull requests, is in [docs/guides/rust-sccache.md](docs/guides/rust-sccache.md).
+
 ### After installing
 
 Most subcommands also need the `dagger` CLI on your `PATH` — run `paws init` to install it

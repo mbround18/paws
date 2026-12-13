@@ -17,6 +17,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
+pub mod sccache;
+pub use sccache::Sccache;
+
 pub const BASE_IMAGE: &str = "rust:1-bookworm";
 
 /// The `builders/rust` Dockerfile (`rust:1-bookworm` + `cargo-llvm-cov` +
@@ -134,6 +137,12 @@ pub fn is_wasm_project(dir: &Path) -> bool {
 /// (research.md R5 in that spec) — the wasm pipeline already can't run
 /// `cargo test` on the host, so there's nothing for `cargo llvm-cov` to
 /// measure.
+///
+/// `sccache` (see [`Sccache`]) is `None` unless the host asked for it: when
+/// set, the image gains a pinned, checksummed `sccache`, every step gets its
+/// settings (credentials as Dagger secrets only), and the build step prints
+/// `sccache --show-stats` after cargo, inside the same step — each step is
+/// its own process tree, so the server and its counters end with it.
 pub fn dagger_pipeline_args(
     source_dir: &str,
     is_wasm: bool,
@@ -141,27 +150,46 @@ pub fn dagger_pipeline_args(
     image: &str,
     cargo: &CargoOptions,
     container: &ContainerOptions,
+    sccache: Option<&Sccache>,
 ) -> Result<Vec<String>> {
     let base = if coverage && !is_wasm {
         Base::Dockerfile(RUST_COVERAGE_DOCKERFILE)
     } else {
         Base::Image(image)
     };
-    let pipeline = container.open(source_dir, &base)?.workdir(SOURCE_ROOT);
+    let mut pipeline = match sccache {
+        Some(sccache) => {
+            let mut with_install = container.clone();
+            with_install.setup.insert(0, Sccache::install_script());
+            let mut pipeline = with_install.open(source_dir, &base)?;
+            for (name, value) in &sccache.env {
+                pipeline = pipeline.env(name, value);
+            }
+            for name in &sccache.secrets {
+                pipeline = pipeline.secret_env(name);
+            }
+            pipeline
+        }
+        None => container.open(source_dir, &base)?,
+    }
+    .workdir(SOURCE_ROOT);
+    let build = |command: Vec<String>| with_sccache_stats(sccache.is_some(), command);
 
-    let pipeline = if is_wasm {
+    pipeline = if is_wasm {
         pipeline
             .exec(["rustup", "target", "add", WASM_TARGET])
             .exec(["rustup", "component", "add", "rustfmt", "clippy"])
             .exec(cargo.fmt())
             .exec(cargo.command("clippy", &["--target", WASM_TARGET, "--", "-D", "warnings"]))
-            .exec(cargo.command("build", &["--target", WASM_TARGET, "--verbose"]))
+            .exec(build(
+                cargo.command("build", &["--target", WASM_TARGET, "--verbose"]),
+            ))
     } else {
         pipeline
             .exec(["rustup", "component", "add", "rustfmt", "clippy"])
             .exec(cargo.fmt())
             .exec(cargo.command("clippy", &["--", "-D", "warnings"]))
-            .exec(cargo.command("build", &["--verbose"]))
+            .exec(build(cargo.command("build", &["--verbose"])))
             .exec(cargo.command("test", &["--verbose"]))
             .exec_if(
                 coverage,
@@ -169,6 +197,23 @@ pub fn dagger_pipeline_args(
             )
     };
     Ok(container.finish(pipeline))
+}
+
+/// `command` unchanged, or (with sccache on) run through `sh` so `sccache
+/// --show-stats` follows it in the same step, keeping cargo's exit status
+/// and never failing on the stats themselves.
+fn with_sccache_stats(enabled: bool, command: Vec<String>) -> Vec<String> {
+    if !enabled {
+        return command;
+    }
+    let mut wrapped = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#""$@"; status=$?; sccache --show-stats || true; exit $status"#.to_string(),
+        "sh".to_string(),
+    ];
+    wrapped.extend(command);
+    wrapped
 }
 
 #[cfg(test)]
@@ -188,8 +233,117 @@ mod tests {
             BASE_IMAGE,
             &CargoOptions::default(),
             &ContainerOptions::default(),
+            None,
         )
         .unwrap()
+    }
+
+    fn sccache() -> Sccache {
+        let vars = [
+            ("SCCACHE_BUCKET", "sccache"),
+            ("SCCACHE_ENDPOINT", "https://s3.example.test"),
+            ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "s3cr3t-value"),
+        ];
+        Sccache::resolve(false, |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+        })
+        .unwrap()
+    }
+
+    fn args_with_sccache(is_wasm: bool) -> Vec<String> {
+        dagger_pipeline_args(
+            "/host/src",
+            is_wasm,
+            false,
+            BASE_IMAGE,
+            &CargoOptions::default(),
+            &ContainerOptions::default(),
+            Some(&sccache()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn without_sccache_nothing_about_it_reaches_the_pipeline() {
+        for is_wasm in [false, true] {
+            let args = args(is_wasm, false);
+            assert!(
+                !args.iter().any(|a| a.contains("sccache")
+                    || a.contains("RUSTC_WRAPPER")
+                    || a.contains("AWS_")
+                    || a == "with-secret-variable"),
+                "{args:?}"
+            );
+            assert!(args.contains(&"--args=cargo,build,--verbose".to_string()) || is_wasm);
+        }
+    }
+
+    #[test]
+    fn sccache_installs_into_the_image_before_the_source_is_copied() {
+        let args = args_with_sccache(false);
+        let dockerfile = args.iter().find(|a| a.starts_with("--contents=")).unwrap();
+        let install = dockerfile.find("RUN set -eu; case").unwrap();
+        let copy = dockerfile.find("COPY . /src").unwrap();
+        assert!(install < copy, "{dockerfile}");
+        assert!(dockerfile.contains(sccache::SCCACHE_VERSION));
+    }
+
+    #[test]
+    fn sccache_sets_the_wrapper_and_passes_credentials_only_as_secrets() {
+        let args = args_with_sccache(false);
+        let env_value = |name: &str| {
+            let i = args
+                .iter()
+                .position(|a| a == &format!("--name={name}"))
+                .unwrap_or_else(|| panic!("{name} missing: {args:?}"));
+            (args[i - 1].clone(), args[i + 1].clone())
+        };
+        assert_eq!(
+            env_value("RUSTC_WRAPPER"),
+            ("with-env-variable".into(), "--value=sccache".into())
+        );
+        assert_eq!(env_value("CARGO_INCREMENTAL").1, "--value=0");
+        assert_eq!(env_value("SCCACHE_BUCKET").1, "--value=sccache");
+        assert_eq!(env_value("SCCACHE_REGION").1, "--value=us-east-1");
+        for secret in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
+            assert_eq!(
+                env_value(secret),
+                (
+                    "with-secret-variable".into(),
+                    format!("--secret=env:{secret}")
+                )
+            );
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("s3cr3t-value") || a.contains("AKIDEXAMPLE")),
+            "a credential value leaked into the dagger args"
+        );
+    }
+
+    #[test]
+    fn sccache_prints_stats_after_the_build_in_the_same_step() {
+        for (is_wasm, build) in [
+            (false, "cargo,build,--verbose"),
+            (
+                true,
+                "cargo,build,--target,wasm32-unknown-unknown,--verbose",
+            ),
+        ] {
+            let args = args_with_sccache(is_wasm);
+            let step = args
+                .iter()
+                .find(|a| a.starts_with("--args=sh,-c,") && a.ends_with(build))
+                .unwrap_or_else(|| panic!("no wrapped build step: {args:?}"));
+            assert!(step.contains("sccache --show-stats || true; exit $status"));
+            // fmt/clippy/test keep their exact shape.
+            assert!(args.contains(&"--args=cargo,fmt,--,--check".to_string()));
+        }
+        assert!(args_with_sccache(false).contains(&"--args=cargo,test,--verbose".to_string()));
     }
 
     #[test]
@@ -315,6 +469,7 @@ mod tests {
             BASE_IMAGE,
             &cargo,
             &ContainerOptions::default(),
+            None,
         )
         .unwrap();
         assert!(args.contains(&"--args=cargo,fmt,--all,--,--check".to_string()));
@@ -377,6 +532,7 @@ mod tests {
             BASE_IMAGE,
             &CargoOptions::default(),
             &container,
+            None,
         )
         .unwrap();
         assert!(args.iter().any(|a| a.starts_with("--contents=")

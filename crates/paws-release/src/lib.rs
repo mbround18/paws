@@ -191,6 +191,14 @@ pub fn prebuilt_image_candidate(builder_dir: &str, version: &str) -> String {
     format!("ghcr.io/mbround18/paws-builders:{name}-{version}")
 }
 
+/// `RUSTC_WRAPPER` for every release build: empty, which cargo reads as "no
+/// wrapper" even over a `build.rustc-wrapper` in the source's own
+/// `.cargo/config.toml`. Release binaries are never built from cached
+/// compiler output (sccache or otherwise), whatever `SCCACHE_*` the host
+/// has set; Dagger passes no host environment in anyway, and this keeps a
+/// wrapper from arriving through the source tree or the image instead.
+const NO_RUSTC_WRAPPER: &str = "";
+
 /// Builds the `dagger core` chain that cross-compiles one release target and
 /// exports the binary — split out as a pure function so the step *order* is
 /// testable without a Dagger engine.
@@ -212,6 +220,7 @@ fn cross_build_pipeline_args(
     paws_core::Pipeline::from_image(prebuilt)
         .mount("/src", request.source_dir)
         .workdir("/src")
+        .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
         .exec([
             "cargo",
@@ -321,6 +330,7 @@ pub async fn build_binary_local(
     let args = paws_core::Pipeline::from_host_dockerfile(&local_builder_dir.to_string_lossy())
         .mount("/src", request.source_dir)
         .workdir("/src")
+        .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
         .exec([
             "cargo",
@@ -1308,10 +1318,59 @@ mod tests {
             "rustup target add must precede cargo build, got {args:?}"
         );
 
+        // Never a compiler cache in a release build (see NO_RUSTC_WRAPPER).
+        let wrapper = args
+            .iter()
+            .position(|a| a == "--name=RUSTC_WRAPPER")
+            .expect("release builds pin RUSTC_WRAPPER");
+        assert_eq!(args[wrapper + 1], "--value=");
+        assert!(wrapper < build);
+
         // The export chain still terminates the pipeline.
         assert_eq!(args[args.len() - 4], "file");
         assert_eq!(args[args.len() - 2], "export");
         assert_eq!(args[args.len() - 1], "--path=/host/out/paws");
+    }
+
+    /// A host with sccache configured (as a `main` push in CI would be) still
+    /// gets an uncached release build: nothing about sccache reaches the
+    /// pipeline, and the wrapper is pinned off.
+    #[test]
+    // edition 2024 made `set_var` unsafe. Only names no other test in this
+    // crate reads are set, so concurrent tests are unaffected.
+    #[allow(unsafe_code)]
+    fn a_release_build_ignores_sccache_in_the_host_environment() {
+        unsafe {
+            std::env::set_var("SCCACHE_BUCKET", "sccache");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "s3cr3t-value");
+        }
+        let request = BuildRequest {
+            builder_dir: "builders/linux-gnu",
+            source_dir: ".",
+            triple: "x86_64-unknown-linux-gnu",
+            package: "paws-cli",
+            binary_name: "paws",
+            builder_version: "v1",
+        };
+        let args = cross_build_pipeline_args("img", &request, "bin", "/host/out");
+        unsafe {
+            std::env::remove_var("SCCACHE_BUCKET");
+            std::env::remove_var("AWS_ACCESS_KEY_ID");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        }
+        assert!(
+            !args.iter().any(|a| a.contains("sccache")
+                || a.contains("SCCACHE_")
+                || a.contains("AWS_")
+                || a == "with-secret-variable"),
+            "{args:?}"
+        );
+        let wrapper = args
+            .iter()
+            .position(|a| a == "--name=RUSTC_WRAPPER")
+            .unwrap();
+        assert_eq!(args[wrapper + 1], "--value=");
     }
 
     #[tokio::test]

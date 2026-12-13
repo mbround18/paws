@@ -416,6 +416,13 @@ pub struct CiArgs {
     #[arg(long)]
     #[serde(default)]
     pub export: Option<String>,
+    /// Build without sccache even when `SCCACHE_BUCKET` and AWS credentials
+    /// are set — only valid with `--toolchain rust`. With both set (and no
+    /// flag), cargo runs through sccache against that S3-compatible bucket;
+    /// see the README's Rust section.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_sccache: bool,
 }
 
 /// `paws run`: see `paws_run` for why it exists.
