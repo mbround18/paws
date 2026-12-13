@@ -104,9 +104,11 @@ configured with) and it's why one builder's download can warm another's. Survivi
 - `linux-gnu/` — `x86_64-unknown-linux-gnu` (native) + `aarch64-unknown-linux-gnu` (via
   `gcc-aarch64-linux-gnu`).
 - `linux-musl-x86_64/`, `linux-musl-aarch64/` — separate images (musl cross toolchains are
-  per-arch, unlike glibc's shared cross-gcc packages), each based on
-  [`messense/rust-musl-cross`](https://github.com/rust-cross/rust-musl-cross) (a maintained,
-  known-good musl cross toolchain — not reimplemented from scratch).
+  per-arch, unlike glibc's shared cross-gcc packages), each based on the official
+  `rust:1-bookworm` image plus Debian's own musl packages: `musl-tools` (`musl-gcc`) for
+  x86_64, and `gcc-aarch64-linux-gnu` driven against `musl-dev:arm64` through musl's gcc
+  specs file for aarch64. C only: Debian has no libstdc++ built against musl, so crates that
+  compile C++ don't build for these targets.
 - `windows-gnu/` — `x86_64-pc-windows-gnu` via `gcc-mingw-w64-x86-64`.
 - `macos/` — `x86_64-apple-darwin` + `aarch64-apple-darwin` via
   [`osxcross`](https://github.com/tpoechtrager/osxcross). SDK fetched automatically from

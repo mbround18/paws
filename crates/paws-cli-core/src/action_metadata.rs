@@ -155,12 +155,17 @@ mod tests {
         let input_names: Vec<&str> = paws_up.inputs.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             input_names,
-            vec!["git-ref", "github-token", "install-dagger", "version"]
+            vec!["git-ref", "github-token", "install-dagger", "verify", "version"]
         );
 
         let git_ref = paws_up.inputs.iter().find(|i| i.name == "git-ref").unwrap();
         assert!(!git_ref.required);
         assert_eq!(git_ref.default.as_deref(), Some(""));
+
+        // Attestation checking is opt-in: the default must stay "false".
+        let verify = paws_up.inputs.iter().find(|i| i.name == "verify").unwrap();
+        assert!(!verify.required);
+        assert_eq!(verify.default.as_deref(), Some("false"));
 
         let version = paws_up.inputs.iter().find(|i| i.name == "version").unwrap();
         assert!(!version.required);

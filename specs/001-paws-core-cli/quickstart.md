@@ -166,7 +166,7 @@ paws release --target aarch64-apple-darwin --tag v0.0.1-prerelease.1 --no-upload
 
 `--target` must be one of `paws_release::known_targets()` (`x86_64`/`aarch64` ×
 `unknown-linux-gnu`/`unknown-linux-musl`/`apple-darwin`, plus `x86_64-pc-windows-gnu`) — each maps
-to a `./builders/<dir>` Dockerfile. Drop `--no-upload` (and set `GITHUB_TOKEN`/`GITHUB_REPOSITORY`,
+to a `./builders/<dir>` Dockerfile. Swap `--no-upload` for `--upload` (and set `GITHUB_TOKEN`/`GITHUB_REPOSITORY`,
 or pass `--repository owner/repo`) to actually create/update the GitHub Release for the tag and
 upload the archive as an asset. `.github/workflows/release.yaml` runs this per-target on every
 `v*` tag push, gated by `paws ci` via `ci.yaml` as a reusable workflow first.

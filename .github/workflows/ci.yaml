@@ -264,8 +264,11 @@ jobs:
       - name: Build paws
         run: cargo build -p paws-cli
 
+      # `paws init` installs the pinned dagger release after checking it
+      # against that release's checksums.txt (security review S-11), the
+      # same path `actions/paws-up` and a laptop use.
       - name: Install dagger CLI
-        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+        run: target/debug/paws init
 
       # Each leg lives in scripts/ci-e2e.sh so `make ci-e2e` runs exactly
       # these locally; the per-leg steps keep the names in the checks UI.
@@ -342,8 +345,11 @@ jobs:
       - name: Build paws
         run: cargo build -p paws-cli
 
+      # `paws init` installs the pinned dagger release after checking it
+      # against that release's checksums.txt (security review S-11), the
+      # same path `actions/paws-up` and a laptop use.
       - name: Install dagger CLI
-        run: curl -fsSL https://dl.dagger.io/dagger/install.sh | BIN_DIR=/usr/local/bin sh
+        run: target/debug/paws init
 
       - name: paws ci --toolchain ${{ matrix.toolchain }} (examples/${{ matrix.fixture }})
         working-directory: examples/${{ matrix.fixture }}
@@ -601,6 +607,26 @@ jobs:
           mkdir -p /tmp/paws-labelled
           tar -xf /tmp/paws-labelled.tar -C /tmp/paws-labelled
           grep -rq "org.opencontainers.image.source" /tmp/paws-labelled
+
+      # A build secret has to reach `RUN --mount=type=secret` and nothing else: the
+      # fixture fails unless it is mounted with the right value, and the value must
+      # not appear in the run's output.
+      - name: paws docker mounts build secrets without leaking them
+        working-directory: examples/docker-build-secret-fixture
+        env:
+          PAWS_BUILD_SECRET_PROBE: expected-probe-value
+        run: |
+          set -euo pipefail
+          output="$(paws docker --image ghcr.io/example/paws-build-secret-fixture \
+            --dockerfile Dockerfile --default-branch __none__ \
+            --build-arg PROBE_RUN="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --build-secret probe=env:PAWS_BUILD_SECRET_PROBE 2>&1)"
+          echo "$output"
+          grep -q "build-secret-probe=mounted$" <<<"$output"  # the echo, not the RUN line
+          grep -q "docker: build succeeded" <<<"$output"
+          # The fixture holds only the value's hash, so the value itself may appear
+          # nowhere. (-c, not -q, keeps the count safe under pipefail.)
+          [ "$(grep -c expected-probe-value <<<"$output" || true)" -eq 0 ]
 
       # One invocation, two images out of one Dockerfile. Both builds run
       # against this job's engine, so the stage they share is built for the

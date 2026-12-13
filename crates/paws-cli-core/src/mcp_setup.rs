@@ -24,17 +24,23 @@ fn server_command() -> String {
     )
 }
 
-fn server_entry() -> serde_json::Value {
+/// `no_publish` adds `--no-publish`, so the configured server never
+/// publishes, pushes or mutates anything.
+fn server_entry(no_publish: bool) -> serde_json::Value {
+    let mut args = vec!["mcp", "serve"];
+    if no_publish {
+        args.push("--no-publish");
+    }
     serde_json::json!({
         "command": server_command(),
-        "args": ["mcp", "serve"],
+        "args": args,
     })
 }
 
 /// Reads `path` as JSON if it exists (empty object otherwise), inserts/
 /// overwrites `mcpServers.paws`, and writes it back — preserving any other
 /// server entries already configured.
-fn merge_mcp_config(path: &std::path::Path) -> anyhow::Result<()> {
+fn merge_mcp_config(path: &std::path::Path, no_publish: bool) -> anyhow::Result<()> {
     let mut config: serde_json::Value = if path.exists() {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -63,7 +69,7 @@ fn merge_mcp_config(path: &std::path::Path) -> anyhow::Result<()> {
     servers
         .as_object_mut()
         .expect("checked above")
-        .insert(SERVER_NAME.to_string(), server_entry());
+        .insert(SERVER_NAME.to_string(), server_entry(no_publish));
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -102,20 +108,25 @@ fn claude_desktop_config_path() -> anyhow::Result<std::path::PathBuf> {
 #[allow(clippy::unused_async)]
 pub async fn run_mcp_setup(args: McpSetupArgs) -> anyhow::Result<()> {
     let client = args.client.as_deref().unwrap_or("claude-code");
+    let command = if args.no_publish {
+        "`paws mcp serve --no-publish`"
+    } else {
+        "`paws mcp serve`"
+    };
     match client {
         "claude-code" => {
             let path = std::path::Path::new(".mcp.json");
-            merge_mcp_config(path)?;
+            merge_mcp_config(path, args.no_publish)?;
             println!(
-                "mcp setup: wrote {} (\"{SERVER_NAME}\" -> `paws mcp serve`)",
+                "mcp setup: wrote {} (\"{SERVER_NAME}\" -> {command})",
                 path.display()
             );
         }
         "claude-desktop" => {
             let path = claude_desktop_config_path()?;
-            merge_mcp_config(&path)?;
+            merge_mcp_config(&path, args.no_publish)?;
             println!(
-                "mcp setup: wrote {} (\"{SERVER_NAME}\" -> `paws mcp serve`)",
+                "mcp setup: wrote {} (\"{SERVER_NAME}\" -> {command})",
                 path.display()
             );
         }
@@ -150,7 +161,7 @@ mod tests {
         )
         .unwrap();
 
-        merge_mcp_config(&path).unwrap();
+        merge_mcp_config(&path, false).unwrap();
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -172,11 +183,11 @@ mod tests {
         let path = dir.join("nested").join(".mcp.json");
         assert!(!path.exists());
 
-        merge_mcp_config(&path).unwrap();
+        merge_mcp_config(&path, false).unwrap();
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(written["mcpServers"]["paws"], server_entry());
+        assert_eq!(written["mcpServers"]["paws"], server_entry(false));
         assert_eq!(
             written["mcpServers"].as_object().unwrap().len(),
             1,
@@ -188,7 +199,7 @@ mod tests {
 
     #[test]
     fn server_entry_runs_this_binary_by_absolute_path() {
-        let entry = server_entry();
+        let entry = server_entry(false);
         let command = entry["command"].as_str().unwrap();
         assert!(
             std::path::Path::new(command).is_absolute(),
@@ -204,12 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn no_publish_writes_the_flag_into_the_server_entry() {
+        let dir = scratch_dir("merge-no-publish");
+        let path = dir.join(".mcp.json");
+
+        merge_mcp_config(&path, true).unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["mcpServers"]["paws"]["args"],
+            serde_json::json!(["mcp", "serve", "--no-publish"])
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn merge_rejects_invalid_json() {
         let dir = scratch_dir("merge-invalid-json");
         let path = dir.join(".mcp.json");
         std::fs::write(&path, "not json").unwrap();
 
-        let err = merge_mcp_config(&path).unwrap_err();
+        let err = merge_mcp_config(&path, false).unwrap_err();
         assert!(err.to_string().contains("is not valid JSON"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -221,7 +249,7 @@ mod tests {
         let path = dir.join(".mcp.json");
         std::fs::write(&path, "[1, 2, 3]").unwrap();
 
-        let err = merge_mcp_config(&path).unwrap_err();
+        let err = merge_mcp_config(&path, false).unwrap_err();
         assert!(err.to_string().contains("does not contain a JSON object"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -233,7 +261,7 @@ mod tests {
         let path = dir.join(".mcp.json");
         std::fs::write(&path, r#"{"mcpServers": "oops"}"#).unwrap();
 
-        let err = merge_mcp_config(&path).unwrap_err();
+        let err = merge_mcp_config(&path, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("\"mcpServers\" key is not a JSON object")
@@ -246,6 +274,7 @@ mod tests {
     async fn run_mcp_setup_rejects_an_unsupported_client() {
         let err = run_mcp_setup(McpSetupArgs {
             client: Some("cursor".to_string()),
+            no_publish: false,
         })
         .await
         .unwrap_err();

@@ -1,35 +1,77 @@
 # syntax=docker/dockerfile:1.29
 #
-# Builder for aarch64-unknown-linux-musl. Based on messense/rust-musl-cross —
-# see linux-musl-x86_64/Dockerfile's comment; this is the aarch64 counterpart
-# (a separate base image, not an add-on package, since musl cross toolchains
-# are built per-arch, not shared like glibc's cross-gcc packages are).
+# Builder for aarch64-unknown-linux-musl, cross-compiled from an x86_64 host.
+# Built from the official rust image plus Debian's own packages, so no third
+# party sits between upstream and paws's musl release binaries (security
+# review S-10). Debian ships no aarch64 musl cross-gcc, but it does ship the
+# two halves: the aarch64 cross-gcc (`gcc-aarch64-linux-gnu`) and musl's
+# arm64 headers, libraries and gcc specs file (`musl-dev:arm64`, multiarch).
+# The wrapper below joins them the same way Debian's own `musl-gcc` does for
+# the native arch. Built through Dagger, not `docker build` directly — see
+# builders/README.md.
+#
+# C only: Debian has no libstdc++ built against musl, so crates that compile
+# C++ (`cc::Build::cpp(true)`, cxx, rocksdb, ...) don't build for this target.
 
-FROM messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+
+# `docker-clean` (in every Debian/Ubuntu base image) deletes the .deb archives
+# after each apt run, which would leave the cache mount below permanently
+# empty -- see builders/README.md for the measurement.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
+        > /etc/apt/apt.conf.d/keep-cache && \
+    dpkg --add-architecture arm64 && \
+    apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        clang \
+        cmake \
+        gcc-aarch64-linux-gnu \
+        musl-dev:arm64 \
+        zip
+
+# The cross-gcc driven against musl, plus the triple-prefixed names the
+# previous (messense/rust-musl-cross) base put on PATH, kept so build scripts
+# and configs that name them still work. binutils are libc-agnostic, so the
+# glibc cross ones serve musl as-is.
+RUN printf '%s\n' '#!/bin/sh' \
+        'exec aarch64-linux-gnu-gcc "$@" -specs /usr/lib/aarch64-linux-musl/musl-gcc.specs' \
+        > /usr/local/bin/aarch64-unknown-linux-musl-gcc && \
+    chmod 0755 /usr/local/bin/aarch64-unknown-linux-musl-gcc && \
+    ln -s aarch64-unknown-linux-musl-gcc /usr/local/bin/aarch64-unknown-linux-musl-cc && \
+    for tool in ar nm objcopy objdump ranlib readelf strip; do \
+        ln -s "/usr/bin/aarch64-linux-gnu-$tool" "/usr/local/bin/aarch64-unknown-linux-musl-$tool"; \
+    done
+
+RUN rustup target add aarch64-unknown-linux-musl && \
+    rustup component add rustfmt clippy
+
+# CARGO_BUILD_TARGET, RUST_MUSL_CROSS_TARGET and TARGET_* match what the
+# previous base set; CC_/AR_ are the per-target names cc-rs reads first.
+#
+# The linker is the plain gcc driver, not the musl wrapper: rustc links musl
+# targets self-contained (its own crt objects and musl libc.a), and musl's
+# specs file replaces gcc's link spec, dropping `-static-pie` handling — the
+# wrapper as linker produces a PIE with a /lib/ld-musl interpreter instead of
+# a static binary (verified when this image was built).
+ENV CARGO_BUILD_TARGET=aarch64-unknown-linux-musl \
+    RUST_MUSL_CROSS_TARGET=aarch64-unknown-linux-musl \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_musl=aarch64-unknown-linux-musl-gcc \
+    AR_aarch64_unknown_linux_musl=aarch64-unknown-linux-musl-ar \
+    TARGET_CC=aarch64-unknown-linux-musl-gcc \
+    TARGET_AR=aarch64-unknown-linux-musl-ar \
+    TARGET_RANLIB=aarch64-unknown-linux-musl-ranlib
 
 WORKDIR /src
-
-# Pick up the base image's OS security fixes (security review S-10). The
-# FROM digest pin means this re-runs whenever Renovate moves that digest.
-RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
-    && rm -rf /var/lib/apt/lists/*
-
-# The base image's stable lags rustc releases by months, and paws uses
-# std APIs newer than it carries (Option::map_or_default, stable 1.97).
-# Reinstall current stable so musl builds match the rust:1 builders; an
-# in-place `rustup update` fails because the image strips component docs.
-RUN rustup toolchain uninstall stable \
-    && rustup toolchain install stable --no-self-update --profile minimal \
-       --component rustfmt,clippy --target aarch64-unknown-linux-musl \
-    && rustup default stable
 
 # Release-metadata ARGs/LABEL come last, deliberately — see
 # builders/linux-gnu/Dockerfile's comment on why (BuildKit cache
 # invalidation cascades downstream from whichever layer's inputs changed;
-# BUILDER_CREATED changes every release). No expensive install layer exists
-# in this Dockerfile today, but keeping the convention consistent means
-# adding one later doesn't silently reintroduce the bug.
+# BUILDER_CREATED changes every release).
 ARG BUILDER_VERSION=0.0.0
 ARG BUILDER_REVISION=unknown
 ARG BUILDER_CREATED=unknown

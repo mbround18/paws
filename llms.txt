@@ -88,6 +88,7 @@ Build and gate a container image the same way `docker-facts` + `docker-release` 
 - `--registry-username` — Username(s) for registries in --registries other than docker.io/ghcr.io (Artifactory, a private registry, etc.), as "&lt;registry&gt;=&lt;username&gt;" pairs, comma-separated — e.g. "myco.jfrog.io=deploy-bot". These are built and published natively through Dagger (`Container.withRegistryAuth`), not via the docker.io/ghcr.io-only `dockerRelease` call. The matching token/password is read from an env var derived from the registry: uppercased, every non-alphanumeric character replaced with `_`, suffixed `_TOKEN` — e.g. "myco.jfrog.io" reads $`MYCO_JFROG_IO_TOKEN`
 - `--label` — Image label as "KEY=VALUE", repeatable. Applied to the built image before it is published, which is where the OCI `org.opencontainers.image.*` set belongs — registries read `image.source` to link a package back to its repository, and an image published without it loses that link and its provenance
 - `--build-arg` — Docker build argument as "KEY=VALUE", repeatable. Merged over any build args a `compose.yml` service already declares, so a workflow can pass `GITHUB_SHA` and friends without a compose file
+- `--build-secret` — Dockerfile build secret as "ID=env:NAME", repeatable. Mounted for `RUN --mount=type=secret,id=ID` at `/run/secrets/ID`, from the host variable `$NAME`, which must be set. The value never reaches the image history, an argv or a cache key; only the name travels
 - `--silent` — Suppress dagger's live build/publish progress; only print output once each pipeline finishes (or on failure). Default is streamed live
 - `--tag-rollup` — Also publish `major` and `major.minor` rollup tags (e.g. `:3` and `:3.2` alongside `:v3.2.1`) for release-quality version tags — the pattern consumers pinning to a major version for stability need. Gated identically to `--with-latest`: only on a real (non-prerelease) version tag build. Off by default; omitting this flag produces byte-identical output to before this flag existed. This is a `paws`-native tag scheme, not a byte-for-byte port of `crazy-max/ghaction-docker-meta`'s semver tag output
 - `--version-prefix` — Prefix for the version tag and its `--tag-rollup` cascade, applied to all of them after any leading `v` is stripped from `--version`: `--version-prefix ""` publishes `:3.2.1`, `:3.2` and `:3`, and `--version-prefix v` publishes `:v3.2.1`, `:v3.2` and `:v3`. Omitted (the default), the original scheme is kept: `:v3.2.1` with unprefixed `:3.2` / `:3`. Git-sha versions keep their `sha-` tag either way
@@ -128,7 +129,7 @@ Build rustdoc; optionally publish it with --provider (github-pages implemented; 
 
 - `--provider` — Comma-delimited publish destination(s): "github-pages", "cloudflare-pages", "s3". Omitted (the default): builds target/doc locally only, nothing published — same as before this flag existed. "cloudflare-pages"/"s3" are recognized but not implemented yet (see docs/ROADMAP.md); "github-pages" publishes for real, auto-selecting the Git Trees or Pages-deployment mechanism from the repository's live Pages configuration
 - `--repository` — "owner/repo" to publish to. Falls back to $`GITHUB_REPOSITORY`. Only used when --provider is given
-- `--branch` (default: `main`) — Branch to publish to (the "github-pages" provider only). Only used when --provider includes "github-pages"
+- `--branch` — Branch to publish to (the "github-pages" provider only). Only used when --provider includes "github-pages". Defaults to "main" — the default becomes "gh-pages" in a future major release, so omitting it prints a warning; pass it explicitly to silence that
 
 ## paws provision
 
@@ -160,18 +161,19 @@ Cross-target build, package, and publish a release binary to GitHub Releases
 - `--package` (default: `paws-cli`) — Cargo package(s) to build, comma-separated (one \[\[bin\]\] each) — e.g. "agent,server". Paired 1:1 with --binary-name
 - `--binary-name` (default: `paws`) — Binary name(s) as declared in each package's \[\[bin\]\] section, comma-separated, paired 1:1 with --package. All built binaries are packaged into one archive
 - `--local-build` — Build locally via Dagger's `docker-build` against paws's embedded generic Rust-Linux builder instead of pulling paws's own prebuilt builder image. Use this outside paws's own repo (e.g. a target repo with no `builders/` directory) — only `paws_release::local_build_targets()` are supported
-- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
+- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--prerelease` — Mark the GitHub Release as a prerelease
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 - `--draft` — Create (or reuse) the GitHub Release as a draft and upload into it, instead of uploading into a published release. Needed for repos with immutable releases, which reject assets added after publishing: upload every target with --draft, then run `paws release publish`. A tag whose release is already published is an error: it is immutable, so cut a new tag rather than re-uploading
-- `--no-upload` — Build and package only; skip the GitHub upload
+- `--upload` — Upload the packaged archive to the GitHub Release. Uploading without it still works but is deprecated (it prints a warning); a future major release will require it
+- `--no-upload` — Build and package only; skip the GitHub upload. Wins if both this and --upload arrive (over MCP, which skips clap's conflict check)
 - `--skip-smoke-test` — Skip the post-build smoke test (not recommended — it's what catches a binary that builds but doesn't actually run)
 
 ## paws release publish
 
 Publish the draft GitHub Release for a tag (staged by `paws release --draft`). A no-op if it is already published
 
-- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
+- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 - `--expect-release-id` — Refuse to publish unless the tag's release has this id (from `paws release manifest`). Requires --expect-assets
 - `--expect-assets` — Refuse to publish unless the release's assets are exactly these: a JSON object of asset name to "sha256:..." digest (the `assets` of `paws release manifest`), inline or as `@path` to a file. Requires --expect-release-id
@@ -180,7 +182,7 @@ Publish the draft GitHub Release for a tag (staged by `paws release --draft`). A
 
 Print the tag's release id and every asset's sha256 digest as JSON (`{"release_id": .., "assets": {name: "sha256:.."}}`), to pass back to `paws release publish --expect-release-id/--expect-assets`
 
-- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
+- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 
 ## paws mcp
@@ -192,10 +194,14 @@ Model Context Protocol integration: expose every `paws` subcommand as an MCP too
 Write/merge an MCP client config so `paws mcp serve` is discoverable
 
 - `--client` — Which MCP client config to write/merge into: "claude-code" (default, project-local `.mcp.json`) or "claude-desktop" (global, platform-specific `claude_desktop_config.json`)
+- `--no-publish` — Write `--no-publish` into the generated server entry, so the server never publishes, pushes or mutates anything (see `paws mcp serve --no-publish`). Off by default, which leaves today's behaviour
 
 ## paws mcp serve
 
 Run the MCP server (stdio transport). Exposes every `paws` subcommand as an MCP tool by calling this crate's `run_*` functions directly
+
+- `--allow-publish` — Let publishing tools (release, docker, semver, assign, helm, docs, ci --publish-artifacts) publish, but only to this checkout's own repository: $`GITHUB_REPOSITORY`, else the cwd's `origin` remote. A call naming any other `repository` is refused. Also set by $`PAWS_MCP_PUBLISH=allow`
+- `--no-publish` — Never publish, push or mutate anything: release builds without uploading, docker never pushes, assign and semver only report, and helm --publish, docs --provider and ci --publish-artifacts are refused. Also set by $`PAWS_MCP_PUBLISH=deny`. With neither flag the server publishes as before and warns that a future major release will default to --no-publish
 
 ## paws llms
 
@@ -278,7 +284,7 @@ Assign an issue or pull request to its owners from `CODEOWNERS`: a PR goes to th
 
 paws also ships composite GitHub Actions for wiring into a *consumer* repo's own CI/CD, separate from the CLI subcommands above — `paws workflow generate` scaffolds a starter workflow using these automatically.
 
-**Pinning (release pipelines).** `@main` and `version: latest` both float: the action code follows `main`, and the binary follows the newest release, prereleases included. Pinning the action to a commit SHA does *not* pin the binary — `version` still defaults to `latest`. In any job that holds publish credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` and `with: version: <tag>`.
+**Pinning (release pipelines).** `@main` and `version: latest` both float: the action code follows `main`, and the binary follows the newest release, prereleases included. Pinning the action to a tag or commit SHA does *not* pin the binary — `version` still defaults to `latest` (the action warns about this). In any job that holds publish credentials, pin the action and set `version: action-ref`: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` with `with: version: action-ref` installs the release tagged at that commit (or the `@vX.Y.Z` tag), and fails for a branch ref or an untagged commit. An explicit `version: <tag>` works too. A future major release will make `action-ref` the default. Add `verify: "true"` to check the archive's build-provenance attestation (`gh attestation verify`) before it is unzipped; releases without an attestation fail the step.
 
 ### paws-up
 
@@ -290,6 +296,7 @@ Downloads a paws release binary for the current runner, puts it on PATH, and ins
     git-ref: 
     github-token: ${{ github.token }}
     install-dagger: true
+    verify: false
     version: latest
 ```
 
@@ -298,7 +305,8 @@ Downloads a paws release binary for the current runner, puts it on PATH, and ins
 - `git-ref` (optional, default: ``) — Build paws from source at this branch, tag or commit of mbround18/paws instead of downloading a release, for trying a change before it is released. Takes precedence over `version`. Needs `cargo` on the runner (GitHub-hosted runners have it) and takes a few minutes.
 - `github-token` (optional, default: `${{ github.token }}`) — Token used to query/download releases (avoids low anonymous rate limits).
 - `install-dagger` (optional, default: `true`) — Also run `paws init` to install the dagger CLI, which most paws subcommands need on PATH. Set to "false" to skip if the runner already has it (e.g. a self-hosted runner with dagger pre-installed).
-- `version` (optional, default: `latest`) — paws version to install, e.g. "v0.0.1-prerelease.1". Defaults to the most recent GitHub Release (prereleases included — this is meant for fast dogfooding iteration, not just stable pins). Pinning this action to a commit does not pin the binary; release pipelines should set this to an explicit tag as well.
+- `verify` (optional, default: `false`) — Set to "true" to check the downloaded archive's build-provenance attestation with `gh attestation verify --repo mbround18/paws` before unzipping it, and fail the step if the check fails. Releases published before attestations were added have none, so with this on, an unattested release fails the install instead of being used, even when `version: latest` fell back to an older release. Ignored with `git-ref`, which builds from source rather than downloading.
+- `version` (optional, default: `latest`) — paws version to install: a release tag (e.g. "v0.0.1-prerelease.1"), "latest" (the default: the most recent GitHub Release, prereleases included), or "action-ref" (the release matching the ref this action is pinned to - the tag for `@vX.Y.Z`, or the highest v* tag on the commit for `@<sha>`; a branch ref such as `@main` fails). With the default, pinning this action does not pin the binary, and a warning says so; release pipelines should set "action-ref" or an explicit tag. A future major release will make "action-ref" the default.
 
 **Outputs**
 
