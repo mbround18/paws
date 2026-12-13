@@ -219,6 +219,9 @@ paws docker --image you/app \
   --label org.opencontainers.image.source=https://github.com/you/app \
   --label org.opencontainers.image.revision="$GITHUB_SHA" \
   --build-arg GITHUB_SHA="$GITHUB_SHA"
+# A matching compose service's `build.args` are read too, with Compose's
+# interpolation (`${VAR:-default}`, `$$`, ...) against the environment;
+# --build-arg overrides them per key
 
 # Build several images out of one Dockerfile in a single run - one --image
 # per --target, in order. They build against one engine, so whatever the

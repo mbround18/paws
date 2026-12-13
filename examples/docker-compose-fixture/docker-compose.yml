@@ -12,4 +12,6 @@ services:
       target: runtime
       args:
         FOO: bar
+        # Compose interpolation: paws resolves this before the build (#104).
+        ALPINE_VERSION: ${ALPINE_VERSION:-3.20}
     image: ghcr.io/example/app:latest

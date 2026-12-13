@@ -18,6 +18,9 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use serde_saphyr as serde_yaml;
 
+mod interpolate;
+pub use interpolate::{InterpolationError, interpolate};
+
 const DEFAULT_DOCKERFILE: &str = "./Dockerfile";
 const DEFAULT_CONTEXT: &str = ".";
 const DEFAULT_CANARY_LABEL: &str = "canary";
@@ -136,39 +139,63 @@ pub struct ComposeResolution {
     pub build_args: Vec<(String, String)>,
 }
 
-fn parse_build_args(args: Option<ComposeBuildArgs>) -> Vec<(String, String)> {
-    match args {
-        None => vec![],
+/// Resolves a service's `build.args` the way Compose does: string values are
+/// interpolated against `env` (see [`interpolate`]), and an arg declared without
+/// a value (`- NAME` in a list, `NAME:` / `NAME: null` in a map) takes `env`'s
+/// value for `NAME`, or is left out when that is unset.
+fn parse_build_args(
+    args: Option<ComposeBuildArgs>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>, InterpolationError> {
+    let entries: Vec<(String, Option<JsonValue>)> = match args {
+        None => return Ok(vec![]),
         Some(ComposeBuildArgs::Map(map)) => map
             .into_iter()
-            .map(|(k, v)| {
-                let value = match v {
-                    JsonValue::String(s) => s,
-                    other => serde_json::to_string(&other)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                };
-                (k, value)
-            })
+            .map(|(k, v)| (k, (!v.is_null()).then_some(v)))
             .collect(),
         Some(ComposeBuildArgs::List(list)) => list
             .into_iter()
-            .filter_map(|entry| {
-                let (name, value) = entry.split_once('=')?;
-                Some((name.to_string(), value.to_string()))
+            .map(|entry| match entry.split_once('=') {
+                Some((name, value)) => (name.to_string(), Some(JsonValue::String(value.into()))),
+                None => (entry, None),
             })
             .collect(),
+    };
+
+    let mut resolved = Vec::with_capacity(entries.len());
+    for (name, value) in entries {
+        let value = match value {
+            None => match env(&name) {
+                Some(value) => value,
+                None => continue,
+            },
+            Some(JsonValue::String(s)) => interpolate(&s, env)?,
+            Some(other) => serde_json::to_string(&other)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        };
+        resolved.push((name, value));
     }
+    Ok(resolved)
 }
 
 /// Ported from `parseDockerCompose`. `imageName` matching, service iteration
 /// order, and the "first matching service wins, no fallback pick" rule
 /// (FR-012 items 2-3) are all load-bearing — a fixture test with two services
 /// (one matching, one not) exercises exactly this.
-pub fn parse_docker_compose(compose_path: &Path, image_name: &str) -> ComposeResolution {
+///
+/// `env` is what the matched service's `build.args` interpolate against (the
+/// process environment, for the CLI). A missing or unparseable file still
+/// falls back to the empty resolution; only a `${VAR:?err}` with no value or a
+/// malformed `$` template in an arg is an error.
+pub fn parse_docker_compose(
+    compose_path: &Path,
+    image_name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ComposeResolution, InterpolationError> {
     let Ok(raw) = std::fs::read_to_string(compose_path) else {
-        return ComposeResolution::default();
+        return Ok(ComposeResolution::default());
     };
     // Service names in document order, matching the TS source's
     // `Object.values(compose.services)` iteration over insertion order.
@@ -176,12 +203,12 @@ pub fn parse_docker_compose(compose_path: &Path, image_name: &str) -> ComposeRes
     // is a sorted BTreeMap without the `preserve_order` feature).
     let ordered_names: Vec<String> = match serde_yaml::from_str::<ServiceOrder>(&raw) {
         Ok(order) => order.services.0,
-        Err(_) => return ComposeResolution::default(),
+        Err(_) => return Ok(ComposeResolution::default()),
     };
 
     let compose: ComposeFile = match serde_yaml::from_str(&raw) {
         Ok(compose) => compose,
-        Err(_) => return ComposeResolution::default(),
+        Err(_) => return Ok(ComposeResolution::default()),
     };
 
     let prefix = format!("{image_name}:");
@@ -197,7 +224,7 @@ pub fn parse_docker_compose(compose_path: &Path, image_name: &str) -> ComposeRes
             continue;
         }
 
-        return match &service.build {
+        return Ok(match &service.build {
             None => ComposeResolution::default(),
             Some(ComposeBuildField::Context(context)) => ComposeResolution {
                 context: Some(context.clone()),
@@ -212,12 +239,12 @@ pub fn parse_docker_compose(compose_path: &Path, image_name: &str) -> ComposeRes
                 dockerfile: dockerfile.clone(),
                 context: context.clone(),
                 target: target.clone(),
-                build_args: parse_build_args(args.clone()),
+                build_args: parse_build_args(args.clone(), env)?,
             },
-        };
+        });
     }
 
-    ComposeResolution::default()
+    Ok(ComposeResolution::default())
 }
 
 /// Inputs mirroring `DockerParityInputs`.
@@ -601,13 +628,20 @@ fn join_relative(base: &str, addition: &str) -> String {
 
 /// Ported from `resolveDockerParity`, tying compose discovery/resolution, push
 /// gating, and tag generation together (spec.md User Story 3).
+///
+/// `env` is what compose `build.args` interpolate against; see
+/// [`parse_docker_compose`].
 // `useless_let_if_seq` wants the compose block below rewritten as an
 // expression initializing `build_args`, but that block resolves four
 // interdependent values (context feeds dockerfile; target only fills when the
 // flag left it empty) — collapsing it into one `map_or_else` would hide that
 // ordering rather than clarify it.
 #[allow(clippy::useless_let_if_seq)]
-pub fn resolve_docker_facts(input: &DockerFactsInput, github: &GithubContext) -> DockerFacts {
+pub fn resolve_docker_facts(
+    input: &DockerFactsInput,
+    github: &GithubContext,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<DockerFacts, InterpolationError> {
     let dockerfile_input = input
         .dockerfile
         .clone()
@@ -623,7 +657,7 @@ pub fn resolve_docker_facts(input: &DockerFactsInput, github: &GithubContext) ->
     let mut build_args = Vec::new();
 
     if let Some(compose_path) = find_docker_compose(&github.workspace, &context_input) {
-        let resolution = parse_docker_compose(&compose_path, &input.image);
+        let resolution = parse_docker_compose(&compose_path, &input.image, env)?;
 
         match (&resolution.dockerfile, &resolution.context) {
             (Some(df), Some(ctx)) => {
@@ -678,14 +712,14 @@ pub fn resolve_docker_facts(input: &DockerFactsInput, github: &GithubContext) ->
         },
     );
 
-    DockerFacts {
+    Ok(DockerFacts {
         context,
         dockerfile,
         target,
         push,
         tags,
         build_args,
-    }
+    })
 }
 
 /// Registries `dockerRelease` (`gh-reusable`'s, read directly from
@@ -1096,12 +1130,9 @@ fn docker_build_pipeline_prefix(build: &BuildSpec<'_>) -> Vec<String> {
         args.push(format!("--target={}", build.target));
     }
     if !build.build_args.is_empty() {
-        let joined = build
-            .build_args
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(",");
+        // Dagger reads a list flag as one CSV record, so a value holding a
+        // comma or quote is CSV-quoted rather than split into two args.
+        let joined = paws_core::csv_join(build.build_args.iter().map(|(k, v)| format!("{k}={v}")));
         args.push(format!("--build-args={joined}"));
     }
     // `with-label` takes one name/value pair per call, so a label set is a chain
@@ -1251,6 +1282,8 @@ pub struct NativeRegistryPublish<'a> {
 }
 
 #[cfg(test)]
+// Compose templates (`${V:-24}`) read to clippy like format arguments.
+#[allow(clippy::literal_string_with_formatting_args)]
 mod tests {
     use super::*;
 
@@ -1476,15 +1509,186 @@ mod tests {
     #[test]
     fn compose_defined_build_resolves_matching_service() {
         let workspace = fixtures_dir().join("docker-compose-fixture");
-        let facts =
-            resolve_docker_facts(&base_input("ghcr.io/example/app"), &base_github(workspace));
+        let facts = resolve_docker_facts(
+            &base_input("ghcr.io/example/app"),
+            &base_github(workspace),
+            &no_env,
+        )
+        .unwrap();
 
         assert_eq!(facts.context, "./app");
         assert_eq!(facts.dockerfile, "./app/Dockerfile");
         assert_eq!(facts.target, "runtime");
+        let mut build_args = facts.build_args;
+        build_args.sort();
         assert_eq!(
-            facts.build_args,
-            vec![("FOO".to_string(), "bar".to_string())]
+            build_args,
+            pairs(&[("ALPINE_VERSION", "3.20"), ("FOO", "bar")])
+        );
+    }
+
+    /// An injected environment, so build-arg tests never read the real one.
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    /// Parses a compose `args:` block (map or list form) and resolves it,
+    /// sorted by key since the map form has no stable order.
+    fn build_args_from_yaml(
+        yaml: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, InterpolationError> {
+        let args: ComposeBuildArgs = serde_yaml::from_str(yaml).unwrap();
+        let mut resolved = parse_build_args(Some(args), &env_of(pairs))?;
+        resolved.sort();
+        Ok(resolved)
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn build_args_interpolate_each_form_in_map_and_list_syntax() {
+        let env = [("SET", "val"), ("EMPTY", "")];
+        let map = "\
+BARE: $SET
+BRACED: ${SET}
+UNSET: ${MISSING}
+COLON_DASH: ${EMPTY:-dflt}
+DASH: ${EMPTY-dflt}
+DASH_UNSET: ${MISSING-dflt}
+ESCAPED: $$SET
+";
+        let list = "\
+- BARE=$SET
+- BRACED=${SET}
+- UNSET=${MISSING}
+- COLON_DASH=${EMPTY:-dflt}
+- DASH=${EMPTY-dflt}
+- DASH_UNSET=${MISSING-dflt}
+- ESCAPED=$$SET
+";
+        let expected = pairs(&[
+            ("BARE", "val"),
+            ("BRACED", "val"),
+            ("COLON_DASH", "dflt"),
+            ("DASH", ""),
+            ("DASH_UNSET", "dflt"),
+            ("ESCAPED", "$SET"),
+            ("UNSET", ""),
+        ]);
+        assert_eq!(build_args_from_yaml(map, &env).unwrap(), expected);
+        assert_eq!(build_args_from_yaml(list, &env).unwrap(), expected);
+    }
+
+    #[test]
+    fn build_args_required_forms_fail_in_map_and_list_syntax() {
+        for yaml in [
+            "SHA: ${GITHUB_SHA:?need a sha}",
+            "- SHA=${GITHUB_SHA:?need a sha}",
+        ] {
+            let err = build_args_from_yaml(yaml, &[("GITHUB_SHA", "")]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "required variable GITHUB_SHA is missing a value: need a sha"
+            );
+        }
+        for yaml in ["SHA: ${GITHUB_SHA?unset}", "- SHA=${GITHUB_SHA?unset}"] {
+            assert!(build_args_from_yaml(yaml, &[]).is_err(), "{yaml}");
+            assert_eq!(
+                build_args_from_yaml(yaml, &[("GITHUB_SHA", "")]).unwrap(),
+                pairs(&[("SHA", "")])
+            );
+        }
+    }
+
+    #[test]
+    fn build_args_without_a_value_come_from_the_env_or_are_skipped() {
+        let env = [("GITHUB_SHA", "abc123")];
+        // List entries with no `=`, and map keys with a null value, read the
+        // variable of the same name; unset, the arg is left out, as in Compose.
+        let list = "- GITHUB_SHA\n- GITHUB_REF_NAME\n";
+        let map = "GITHUB_SHA:\nGITHUB_REF_NAME: null\n";
+        let expected = pairs(&[("GITHUB_SHA", "abc123")]);
+        assert_eq!(build_args_from_yaml(list, &env).unwrap(), expected);
+        assert_eq!(build_args_from_yaml(map, &env).unwrap(), expected);
+    }
+
+    #[test]
+    fn build_args_keep_non_string_map_values_as_their_yaml_text() {
+        assert_eq!(
+            build_args_from_yaml("N: 24\nB: true\n", &[]).unwrap(),
+            pairs(&[("B", "true"), ("N", "24")])
+        );
+    }
+
+    #[test]
+    fn build_args_resolve_the_issue_104_compose_block() {
+        let yaml = "\
+RUST_VERSION: ${RUST_VERSION:-1.96}
+NODE_VERSION: ${NODE_VERSION:-24}
+GITHUB_SHA: ${GITHUB_SHA:-}
+";
+        assert_eq!(
+            build_args_from_yaml(yaml, &[("GITHUB_SHA", "deadbeef")]).unwrap(),
+            pairs(&[
+                ("GITHUB_SHA", "deadbeef"),
+                ("NODE_VERSION", "24"),
+                ("RUST_VERSION", "1.96"),
+            ])
+        );
+    }
+
+    #[test]
+    fn compose_fixture_build_arg_defaults_reach_the_facts() {
+        let workspace = fixtures_dir().join("docker-compose-fixture");
+        let input = base_input("ghcr.io/example/app");
+        let github = base_github(workspace);
+
+        let defaulted = resolve_docker_facts(&input, &github, &no_env).unwrap();
+        assert!(
+            defaulted
+                .build_args
+                .contains(&("ALPINE_VERSION".to_string(), "3.20".to_string())),
+            "{:?}",
+            defaulted.build_args
+        );
+
+        let overridden =
+            resolve_docker_facts(&input, &github, &env_of(&[("ALPINE_VERSION", "3.21")])).unwrap();
+        assert!(
+            overridden
+                .build_args
+                .contains(&("ALPINE_VERSION".to_string(), "3.21".to_string())),
+            "{:?}",
+            overridden.build_args
+        );
+    }
+
+    #[test]
+    fn a_comma_in_a_build_arg_value_is_quoted_not_split() {
+        let build_args = pairs(&[("LIST", "a,b"), ("PLAIN", "x")]);
+        let args = build_only_pipeline_args(&BuildSpec {
+            context: ".",
+            dockerfile: "./Dockerfile",
+            target: "",
+            build_args: &build_args,
+            labels: &[],
+        });
+        assert!(
+            args.contains(&"--build-args=\"LIST=a,b\",PLAIN=x".to_string()),
+            "{args:?}"
         );
     }
 
@@ -1494,10 +1698,11 @@ mod tests {
 
         // "sidecar" is first in file order but doesn't match; "app" matches
         // and must win. An unmatched image name gets the empty fallback.
-        let matched = parse_docker_compose(&compose, "ghcr.io/example/app");
+        let matched = parse_docker_compose(&compose, "ghcr.io/example/app", &no_env).unwrap();
         assert_eq!(matched.context.as_deref(), Some("./app"));
 
-        let unmatched = parse_docker_compose(&compose, "ghcr.io/example/nonexistent");
+        let unmatched =
+            parse_docker_compose(&compose, "ghcr.io/example/nonexistent", &no_env).unwrap();
         assert_eq!(unmatched, ComposeResolution::default());
     }
 
@@ -1513,7 +1718,7 @@ mod tests {
             "services:\n  zeta:\n    image: ghcr.io/example/app:1\n    build: ./zeta\n  alpha:\n    image: ghcr.io/example/app:1\n    build: ./alpha\n",
         )
         .unwrap();
-        let resolved = parse_docker_compose(&compose, "ghcr.io/example/app");
+        let resolved = parse_docker_compose(&compose, "ghcr.io/example/app", &no_env).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(resolved.context.as_deref(), Some("./zeta"));
     }
@@ -1524,7 +1729,9 @@ mod tests {
         let facts = resolve_docker_facts(
             &base_input("ghcr.io/example/plain"),
             &base_github(workspace),
-        );
+            &no_env,
+        )
+        .unwrap();
 
         assert_eq!(facts.context, ".");
         assert_eq!(facts.dockerfile, "./Dockerfile");
@@ -1537,11 +1744,11 @@ mod tests {
         github.event_name = "pull_request".to_string();
         github.git_ref = "refs/heads/some-pr-branch".to_string();
 
-        let without_label = resolve_docker_facts(&base_input("img"), &github);
+        let without_label = resolve_docker_facts(&base_input("img"), &github, &no_env).unwrap();
         assert!(!without_label.push);
 
         github.pr_labels = vec!["canary".to_string()];
-        let with_label = resolve_docker_facts(&base_input("img"), &github);
+        let with_label = resolve_docker_facts(&base_input("img"), &github, &no_env).unwrap();
         assert!(with_label.push);
     }
 
@@ -1552,7 +1759,7 @@ mod tests {
         let mut input = base_input("img");
         input.force_push = true;
 
-        let facts = resolve_docker_facts(&input, &github);
+        let facts = resolve_docker_facts(&input, &github, &no_env).unwrap();
         assert!(facts.push);
     }
 
@@ -1561,10 +1768,18 @@ mod tests {
         let workspace = fixtures_dir().join("docker-fixture");
         let mut github = base_github(workspace);
         github.git_ref = "refs/heads/main".to_string();
-        assert!(resolve_docker_facts(&base_input("img"), &github).push);
+        assert!(
+            resolve_docker_facts(&base_input("img"), &github, &no_env)
+                .unwrap()
+                .push
+        );
 
         github.git_ref = "refs/tags/v1.0.0".to_string();
-        assert!(resolve_docker_facts(&base_input("img"), &github).push);
+        assert!(
+            resolve_docker_facts(&base_input("img"), &github, &no_env)
+                .unwrap()
+                .push
+        );
     }
 
     #[test]

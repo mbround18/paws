@@ -1497,6 +1497,7 @@ dependencies = [
 name = "paws-docker"
 version = "0.1.0"
 dependencies = [
+ "paws-core",
  "semver",
  "serde",
  "serde-saphyr",

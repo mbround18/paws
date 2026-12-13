@@ -1322,7 +1322,10 @@ async fn run_docker_pipeline(
             default_branch: default_branch.clone(),
             pr_labels: labels.clone(),
         },
-    );
+        // Compose interpolates build args against the process environment.
+        &|name: &str| std::env::var(name).ok(),
+    )
+    .context("resolving compose build args")?;
 
     // --build-arg wins over a compose service's own value for the same key, so a
     // workflow can override what the file declares.
