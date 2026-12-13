@@ -218,7 +218,7 @@ services:
         BUILDER_VERSION: ${VERSION:-dev}
         BUILDER_REVISION: ${REVISION:-unknown}
         BUILDER_CREATED: ${CREATED:-unknown}
-        HELM_VERSION: ${HELM_VERSION:-v3.16.4}
+        HELM_VERSION: ${HELM_VERSION:-v3.22.2}
       cache_from:
         - type=registry,ref=ghcr.io/mbround18/paws-builders:cache-helm
       cache_to:

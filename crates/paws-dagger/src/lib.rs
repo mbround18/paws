@@ -1343,6 +1343,25 @@ pub async fn call(invocation: DaggerCall) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
+/// Flags whose value may carry a caller's data (an `--env` value, a written
+/// file, Docker build args) and so never goes into an error message.
+const VALUE_FLAGS: &[&str] = &["--value=", "--contents=", "--build-args="];
+
+/// `args` joined for an error message, with every [`VALUE_FLAGS`] value
+/// replaced by `***`: the error is printed to the CI log, which only masks
+/// the secrets it was told about.
+fn redacted_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            VALUE_FLAGS
+                .iter()
+                .find(|flag| arg.starts_with(*flag))
+                .map_or_else(|| arg.clone(), |flag| format!("{flag}***"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn core_once(args: &[String]) -> Result<String> {
     // Plain progress, even though nobody watches it: dagger's default
     // non-TTY summary says only `! exit code: 1` for a failed step, so a
@@ -1362,10 +1381,10 @@ async fn core_once(args: &[String]) -> Result<String> {
         match failed_step_output(&stderr) {
             Some(step_output) => anyhow::bail!(
                 "dagger core {}: failed: {}\n--- output of the failed step ---\n{step_output}",
-                args.join(" "),
+                redacted_args(args),
                 dagger_error_line(&stderr).unwrap_or("a step failed"),
             ),
-            None => anyhow::bail!("dagger core {}: failed: {stderr}", args.join(" ")),
+            None => anyhow::bail!("dagger core {}: failed: {stderr}", redacted_args(args)),
         }
     }
 
@@ -1564,7 +1583,10 @@ pub async fn core_streaming(args: &[String]) -> Result<()> {
             retry_backoff(attempt).await;
             continue;
         }
-        anyhow::bail!("dagger core {}: failed (see output above)", args.join(" "));
+        anyhow::bail!(
+            "dagger core {}: failed (see output above)",
+            redacted_args(args)
+        );
     }
     unreachable!("loop always returns or bails by the final attempt")
 }
@@ -1576,6 +1598,34 @@ pub async fn core_streaming(args: &[String]) -> Result<()> {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_messages_redact_value_carrying_args() {
+        let args: Vec<String> = [
+            "container",
+            "with-env-variable",
+            "--name=GITHUB_TOKEN",
+            "--value=ghs_secret",
+            "with-new-file",
+            "--path=/x",
+            "--contents=password=hunter2",
+            "--build-args=TOKEN=abc",
+            "with-exec",
+            "--args=cargo,test",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let joined = redacted_args(&args);
+        assert_eq!(
+            joined,
+            "container with-env-variable --name=GITHUB_TOKEN --value=*** with-new-file \
+             --path=/x --contents=*** --build-args=*** with-exec --args=cargo,test"
+        );
+        for secret in ["ghs_secret", "hunter2", "abc"] {
+            assert!(!joined.contains(secret), "{secret} leaked");
+        }
+    }
 
     #[test]
     fn short_cache_version_is_a_deterministic_64_char_hex_sha256() {

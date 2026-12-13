@@ -11,7 +11,13 @@
 # (crates/paws-rust's `dagger_pipeline_args` only swaps to this image's `docker-build` chain when
 # `coverage` is true; see specs/004-rust-coverage/research.md R2).
 
-FROM rust:1-bookworm
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+
+# Pick up the base image's OS security fixes (security review S-10). The
+# FROM digest pin means this re-runs whenever Renovate moves that digest.
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN rustup component add llvm-tools-preview \
     && cargo install cargo-llvm-cov --locked

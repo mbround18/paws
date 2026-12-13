@@ -194,6 +194,13 @@ pub struct GithubAppLoginArgs {
     #[arg(long)]
     #[serde(default)]
     pub repository: Option<String>,
+    /// Narrow the token to these permissions, as NAME=LEVEL (e.g.
+    /// `--permission contents=write --permission packages=write`).
+    /// Repeatable. Without it the token carries the App's own permissions.
+    /// Either way the token only covers --repository.
+    #[arg(long = "permission", value_name = "NAME=LEVEL")]
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
