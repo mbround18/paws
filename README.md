@@ -88,22 +88,33 @@ most subcommands need both:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Pin a specific release, e.g. `v0.0.1-prerelease.18`, instead of tracking the newest one. |
+| `version` | `latest` | Pin a specific release, e.g. `v0.0.1-prerelease.18`, or `action-ref` to install the release matching the action's own pinned tag or SHA, instead of tracking the newest one. |
 | `github-token` | `${{ github.token }}` | Token used to query/download the release — override if the default token's rate limit is a problem. |
 | `install-dagger` | `true` | Set to `false` to skip `paws init` (e.g. a self-hosted runner that already has `dagger` on `PATH`). |
+| `verify` | `false` | Set to `true` to check the archive's build-provenance attestation with `gh attestation verify` before unzipping it. Releases without an attestation fail the step. |
 
 **Pinning in release pipelines.** `@main` follows this repo's `main` branch, and `version: latest`
 follows the newest release, prereleases included. Pinning only the action (`@<sha>`) still
-downloads the latest binary. In any job that holds publish credentials (registry tokens, a
-`contents: write` token), pin both:
+downloads the latest binary (the action warns about this). In any job that holds publish
+credentials (registry tokens, a `contents: write` token), pin the action and make the binary
+follow it:
 
 ```yaml
 - uses: mbround18/paws/actions/paws-up@<commit-sha> # v0.0.1-prerelease.56
   with:
-    version: v0.0.1-prerelease.56
+    version: action-ref # the release tagged at that commit; or an explicit tag
 ```
 
+`action-ref` fails on a branch ref such as `@main`, and on a commit with no release tag. A future
+major release will make it the default; see
+[`actions/paws-up/README.md`](actions/paws-up/README.md#pinning-in-release-pipelines).
+
 Pin the install script the same way: fetch it from a tag rather than `main`, and set `PAWS_VERSION`.
+
+To also check the binary's build-provenance attestation, set `verify: "true"` on `paws-up`, or
+`PAWS_VERIFY=1` for the install script (needs the `gh` CLI). Releases from before attestations were
+added have none and fail the check; see
+[`actions/paws-up`](actions/paws-up/README.md#verifying-the-binary).
 
 <details>
 <summary><strong>From source</strong> (only if you're building/modifying <code>paws</code> itself — see <a href="#contributing--development">Contributing / development</a>)</summary>
@@ -219,6 +230,12 @@ paws docker --image you/app \
   --label org.opencontainers.image.source=https://github.com/you/app \
   --label org.opencontainers.image.revision="$GITHUB_SHA" \
   --build-arg GITHUB_SHA="$GITHUB_SHA"
+
+# Pass a credential to the build as a secret, not a build arg (build args land
+# in the image history). Read it in the Dockerfile with
+#   RUN --mount=type=secret,id=npm_token NPM_TOKEN="$(cat /run/secrets/npm_token)" npm ci
+# Only the variable's name is passed to Dagger; $NPM_TOKEN must be set.
+paws docker --image you/app --build-secret npm_token=env:NPM_TOKEN
 
 # Build several images out of one Dockerfile in a single run - one --image
 # per --target, in order. They build against one engine, so whatever the
@@ -344,9 +361,10 @@ dagger = "0.18.10"    # what `paws init` installs
 semgrep = "1.99.0"    # scanner images `paws audit` runs
 ```
 
-Pinning `dagger` matters more than it looks: unpinned, `paws init` installs
-whatever the install script currently serves, so two runs weeks apart can leave
-different engines behind.
+Unpinned, `paws init` installs the dagger release this paws version was tested
+with. Either way it checks the download against that release's `checksums.txt`
+and refuses to install on a mismatch. Pin `dagger` here to keep the engine fixed
+across paws upgrades.
 
 `paws docker` and `paws helm` are stack-agnostic —
 they work from a `Dockerfile`/`docker-compose.yml` or a `charts/*/Chart.yaml` layout respectively,

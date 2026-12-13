@@ -220,10 +220,34 @@ pub struct McpSetupArgs {
     #[arg(long)]
     #[serde(default)]
     pub client: Option<String>,
+    /// Write `--no-publish` into the generated server entry, so the server
+    /// never publishes, pushes or mutates anything (see `paws mcp serve
+    /// --no-publish`). Off by default, which leaves today's behaviour.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_publish: bool,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-pub struct McpServeArgs {}
+pub struct McpServeArgs {
+    /// Let publishing tools (release, docker, semver, assign, helm, docs,
+    /// ci --publish-artifacts) publish, but only to this checkout's own
+    /// repository: $`GITHUB_REPOSITORY`, else the cwd's `origin` remote. A
+    /// call naming any other `repository` is refused. Also set by
+    /// $`PAWS_MCP_PUBLISH=allow`.
+    #[arg(long, conflicts_with = "no_publish")]
+    #[serde(default)]
+    pub allow_publish: bool,
+    /// Never publish, push or mutate anything: release builds without
+    /// uploading, docker never pushes, assign and semver only report, and
+    /// helm --publish, docs --provider and ci --publish-artifacts are
+    /// refused. Also set by $`PAWS_MCP_PUBLISH=deny`. With neither flag the
+    /// server publishes as before and warns that a future major release will
+    /// default to --no-publish.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_publish: bool,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum LlmsCommand {
@@ -633,9 +657,19 @@ pub struct DockerArgs {
     /// Docker build argument as "KEY=VALUE", repeatable. Merged over any
     /// build args a `compose.yml` service already declares, so a workflow can
     /// pass `GITHUB_SHA` and friends without a compose file.
+    ///
+    /// Build args are not secret: they land in the image history and in
+    /// Dagger's argv and cache keys. Pass credentials with `--build-secret`.
     #[arg(long = "build-arg")]
     #[serde(default)]
     pub build_args: Vec<String>,
+    /// Dockerfile build secret as "ID=env:NAME", repeatable. Mounted for
+    /// `RUN --mount=type=secret,id=ID` at `/run/secrets/ID`, from the host
+    /// variable `$NAME`, which must be set. The value never reaches the image
+    /// history, an argv or a cache key; only the name travels.
+    #[arg(long = "build-secret")]
+    #[serde(default)]
+    pub build_secrets: Vec<String>,
     /// Suppress dagger's live build/publish progress; only print output
     /// once each pipeline finishes (or on failure). Default is streamed
     /// live.
@@ -694,6 +728,13 @@ pub struct DockerArgs {
     #[arg(long)]
     #[serde(default)]
     pub tag_schedule: bool,
+    /// Never push, whatever `--push`, the branch, the event or a canary
+    /// label would decide. Not a CLI flag and not in the MCP schema: `paws
+    /// mcp serve --no-publish` sets it.
+    #[arg(skip)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub never_push: bool,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -883,10 +924,12 @@ pub struct DocsArgs {
     #[serde(default)]
     pub repository: Option<String>,
     /// Branch to publish to (the "github-pages" provider only). Only used
-    /// when --provider includes "github-pages".
-    #[arg(long, default_value = "main")]
-    #[serde(default = "field_defaults::main_branch")]
-    pub branch: String,
+    /// when --provider includes "github-pages". Defaults to "main" — the
+    /// default becomes "gh-pages" in a future major release, so omitting it
+    /// prints a warning; pass it explicitly to silence that.
+    #[arg(long)]
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, clap::Args, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -948,7 +991,7 @@ pub struct HelmArgs {
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ReleaseArgs {
     /// Follow-up actions on an existing release (`paws release publish`).
-    /// Without one, `paws release` builds and uploads as before.
+    /// Without one, `paws release` builds and (with `--upload`) uploads.
     ///
     /// CLI-only: skipped by serde/schemars, so the MCP `release` tool's
     /// schema is unchanged.
@@ -998,7 +1041,8 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub local_build: bool,
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     #[serde(default)]
     pub tag: Option<String>,
@@ -1019,7 +1063,14 @@ pub struct ReleaseArgs {
     #[arg(long)]
     #[serde(default)]
     pub draft: bool,
-    /// Build and package only; skip the GitHub upload.
+    /// Upload the packaged archive to the GitHub Release. Uploading without
+    /// it still works but is deprecated (it prints a warning); a future
+    /// major release will require it.
+    #[arg(long, conflicts_with = "no_upload")]
+    #[serde(default)]
+    pub upload: bool,
+    /// Build and package only; skip the GitHub upload. Wins if both this
+    /// and --upload arrive (over MCP, which skips clap's conflict check).
     #[arg(long)]
     #[serde(default)]
     pub no_upload: bool,
@@ -1043,7 +1094,8 @@ pub enum ReleaseCommand {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReleasePublishArgs {
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     pub tag: Option<String>,
     /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
@@ -1063,7 +1115,8 @@ pub struct ReleasePublishArgs {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReleaseManifestArgs {
-    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
     #[arg(long)]
     pub tag: Option<String>,
     /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.

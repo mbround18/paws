@@ -9,7 +9,23 @@
 #   curl -fsSL https://raw.githubusercontent.com/mbround18/paws/main/scripts/install.sh | sh
 # Pin a version:
 #   PAWS_VERSION=v0.0.1-prerelease.18 curl -fsSL .../install.sh | sh
+# Check the archive's build-provenance attestation before unzipping it
+# (needs the `gh` CLI, logged in; fails if the release has no attestation):
+#   PAWS_VERIFY=1 curl -fsSL .../install.sh | sh
 set -eu
+
+verify="${PAWS_VERIFY:-0}"
+case "$verify" in
+  0|1) ;;
+  *)
+    echo "PAWS_VERIFY must be 0 or 1, got: $verify" >&2
+    exit 1
+    ;;
+esac
+if [ "$verify" = 1 ] && ! command -v gh >/dev/null 2>&1; then
+  echo "PAWS_VERIFY=1 needs the gh CLI (https://cli.github.com) to check the attestation, and it is not on PATH" >&2
+  exit 1
+fi
 
 os=""
 case "$(uname -s)" in
@@ -94,6 +110,19 @@ install_dir="${PAWS_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$install_dir"
 
 curl -fsSL -o "$tmp_dir/$archive" "$url"
+
+# Opt-in provenance check, before anything from the archive is unpacked or
+# run. Fails closed: releases from before the release workflow started
+# attesting have no attestation, and are rejected rather than installed.
+if [ "$verify" = 1 ]; then
+  echo "Verifying build provenance of $archive"
+  if ! gh attestation verify "$tmp_dir/$archive" --repo mbround18/paws \
+      --signer-workflow mbround18/paws/.github/workflows/release.yaml; then
+    echo "Attestation check failed for $archive ($version): it has no valid build-provenance attestation from mbround18/paws, either because it was modified or because $version predates attested releases. Not installing it. Set PAWS_VERSION to an attested release, or unset PAWS_VERIFY." >&2
+    exit 1
+  fi
+fi
+
 unzip -o -j "$tmp_dir/$archive" -d "$install_dir" >/dev/null
 chmod +x "$install_dir/$exe_name"
 

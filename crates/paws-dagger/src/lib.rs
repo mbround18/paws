@@ -8,6 +8,9 @@ use anyhow::{Context, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+pub mod build_secret;
+pub use build_secret::BuildSecret;
+
 /// Attempt count and backoff (3s/6s/12s between attempts, ~21s worst case)
 /// shared by every retry loop in this crate — matches
 /// [`remote_image_exists_with_retry`]'s already-tuned values.
@@ -231,12 +234,15 @@ async fn ensure_engine_started() -> Result<String> {
     if let Some(name) = find_engine_container().await? {
         return Ok(name);
     }
-    core_once(&[
-        "container".into(),
-        "from".into(),
-        "--address=alpine:3.20".into(),
-        "platform".into(),
-    ])
+    core_once(
+        &[
+            "container".into(),
+            "from".into(),
+            "--address=alpine:3.20".into(),
+            "platform".into(),
+        ],
+        &[],
+    )
     .await
     .context("failed to start the Dagger engine for cache restore")?;
     find_engine_container()
@@ -275,15 +281,7 @@ async fn find_engine_volume(container: &str) -> Result<String> {
 /// constraint (up to 512 chars) and stays the full descriptive string;
 /// only `version` needs this.
 fn short_cache_version(key: &str) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(key.as_bytes());
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    sha256_hex(key.as_bytes())
 }
 
 /// How the engine-state archive is keyed in the Actions cache.
@@ -1202,35 +1200,38 @@ pub async fn ensure_available() -> Result<()> {
     }
 }
 
-/// Installs the `dagger` CLI itself via its official install script
-/// (`https://dl.dagger.io/dagger/install.sh`) — the same script
-/// `.github/workflows/ci.yaml`/`release.yaml` already use, ported here so
-/// `paws init` (and `actions/paws-up`) don't need their own copy of it.
-/// Not a `dagger`/`docker`/`cross` spawn itself (it shells to `sh`, running
-/// the fetched installer script), so it sits outside ADR-0001's "route
-/// container execution through Dagger" scope — this installs the tool that
-/// scope is about, it doesn't execute a pipeline.
-///
-/// The script's own default install location (`./bin`, relative to
-/// whatever the current directory happens to be — confirmed by reading the
-/// script itself, not assumed) isn't useful for this; `BIN_DIR` is pinned
-/// to `$HOME/.local/bin` instead, mirroring `actions/paws-up`'s own install
-/// directory. In a GitHub Actions run (`$GITHUB_PATH` set), that directory
-/// is also appended there so a later step's `dagger` calls resolve without
-/// the caller having to touch `PATH` itself.
+/// The `dagger` release `paws init` installs when `paws.toml` has no
+/// `[tools] dagger` pin. Bumped by Renovate (the `dagger/dagger`
+/// customManager in `renovate.json`), so it moves on a reviewed commit, never
+/// on whatever an upstream install script serves that day (security review
+/// S-11).
+pub const DEFAULT_DAGGER_VERSION: &str = "v0.21.12";
+
+/// Where `dagger` release archives and their `checksums.txt` are published.
+const DAGGER_RELEASES_URL: &str = "https://github.com/dagger/dagger/releases/download";
+
+/// Installs the `dagger` CLI at [`DEFAULT_DAGGER_VERSION`]. See
+/// [`install_cli_with_version`].
 pub async fn install_cli() -> Result<std::path::PathBuf> {
     install_cli_with_version(None).await
 }
 
-/// [`install_cli`] pinned to a specific `dagger` release.
+/// Installs the `dagger` CLI into `$HOME/.local/bin` (the directory
+/// `actions/paws-up` installs `paws` into) and returns that directory.
 ///
-/// Unpinned, `install.sh` serves whatever is current, so two `paws init` runs
-/// weeks apart can leave different engines behind and a pipeline that worked
-/// last month can fail with no local change. A `[tools] dagger = "..."` entry
-/// in `paws.toml` makes that reproducible.
+/// `version` is a `[tools] dagger = "..."` pin from `paws.toml`; `None` (or
+/// blank) means [`DEFAULT_DAGGER_VERSION`]. Either way the release archive for
+/// this host is downloaded directly from dagger's GitHub release and checked
+/// against the SHA-256 in that release's `checksums.txt` before anything is
+/// extracted; a mismatch or a missing entry fails closed and installs nothing.
+/// No script is fetched or piped to `sh`.
 ///
-/// The version travels as `$DAGGER_VERSION`, which is the install script's own
-/// documented knob — this does not reimplement the installer.
+/// Extraction shells to `tar` (present on every Linux and macOS host dagger
+/// ships for), which is not a container spawn, so this sits outside
+/// ADR-0001's "route container execution through Dagger" scope: it installs
+/// the tool that scope is about. In a GitHub Actions run (`$GITHUB_PATH` set)
+/// the directory is also appended there, so later steps resolve `dagger`
+/// without touching `PATH` themselves.
 pub async fn install_cli_with_version(version: Option<&str>) -> Result<std::path::PathBuf> {
     let home =
         std::env::var("HOME").context("HOME is not set - can't determine an install directory")?;
@@ -1239,25 +1240,20 @@ pub async fn install_cli_with_version(version: Option<&str>) -> Result<std::path
         .await
         .context("failed to create the dagger install directory")?;
 
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg("curl -fsSL https://dl.dagger.io/dagger/install.sh | sh")
-        .env("BIN_DIR", &install_dir);
-    if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
-        command.env("DAGGER_VERSION", version);
-    }
-    let output = command
-        .output()
-        .await
-        .context("failed to run the dagger install script")?;
+    let version = dagger_version(version);
+    let asset = dagger_asset_name(&version, std::env::consts::OS, std::env::consts::ARCH)?;
+    let client = reqwest::Client::new();
+    let checksums = String::from_utf8(
+        download(
+            &client,
+            &format!("{DAGGER_RELEASES_URL}/{version}/checksums.txt"),
+        )
+        .await?,
+    )
+    .context("dagger's checksums.txt is not UTF-8")?;
+    let archive = download(&client, &format!("{DAGGER_RELEASES_URL}/{version}/{asset}")).await?;
 
-    if !output.status.success() {
-        anyhow::bail!(
-            "dagger install script failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    install_verified_archive(&archive, &checksums, &asset, &install_dir).await?;
 
     if let Ok(github_path) = std::env::var("GITHUB_PATH") {
         use tokio::io::AsyncWriteExt;
@@ -1272,6 +1268,169 @@ pub async fn install_cli_with_version(version: Option<&str>) -> Result<std::path
     }
 
     Ok(install_dir)
+}
+
+/// The release tag to install: a `[tools] dagger` pin with or without its
+/// leading `v` (`"0.18.10"` and `"v0.18.10"` both work, as they did with the
+/// install script), or [`DEFAULT_DAGGER_VERSION`] when unpinned.
+fn dagger_version(pinned: Option<&str>) -> String {
+    match pinned.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if v.starts_with('v') => v.to_string(),
+        Some(v) => format!("v{v}"),
+        None => DEFAULT_DAGGER_VERSION.to_string(),
+    }
+}
+
+/// The release archive name for `os`/`arch` (Rust's `std::env::consts`
+/// spelling), e.g. `dagger_v0.21.12_linux_amd64.tar.gz`. Windows ships a
+/// `.zip` that this installer doesn't handle; it was never supported by the
+/// `sh` install script this replaced either.
+fn dagger_asset_name(version: &str, os: &str, arch: &str) -> Result<String> {
+    let os = match os {
+        "linux" => "linux",
+        "macos" => "darwin",
+        other => anyhow::bail!(
+            "`paws init` can't install dagger on {other}; see https://docs.dagger.io/install"
+        ),
+    };
+    let arch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "arm" if os == "linux" => "armv7",
+        other => anyhow::bail!(
+            "dagger publishes no {os} build for {other}; see https://docs.dagger.io/install"
+        ),
+    };
+    Ok(format!("dagger_{version}_{os}_{arch}.tar.gz"))
+}
+
+/// GETs `url` and returns the body, failing on any non-2xx status.
+async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {url}"))?
+        .error_for_status()
+        .with_context(|| format!("failed to download {url}"))?;
+    Ok(response
+        .bytes()
+        .await
+        .with_context(|| format!("failed to read {url}"))?
+        .to_vec())
+}
+
+/// The lowercase hex SHA-256 `checksums.txt` lists for `asset`. The file is
+/// `sha256sum` output (`<hex>  <name>`, with an optional `*` binary marker).
+/// The name must match exactly; a missing entry, a malformed digest, or two
+/// entries that disagree is an error, never a skipped check.
+fn expected_sha256(checksums: &str, asset: &str) -> Result<String> {
+    let mut found: Option<String> = None;
+    for line in checksums.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(digest), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if name.strip_prefix('*').unwrap_or(name) != asset {
+            continue;
+        }
+        anyhow::ensure!(
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "checksums.txt has a malformed SHA-256 for {asset}"
+        );
+        let digest = digest.to_ascii_lowercase();
+        if let Some(previous) = &found {
+            anyhow::ensure!(
+                *previous == digest,
+                "checksums.txt lists conflicting SHA-256s for {asset}"
+            );
+        }
+        found = Some(digest);
+    }
+    found.with_context(|| format!("checksums.txt has no entry for {asset}; refusing to install"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Checks `archive` against `checksums` before extracting anything, then
+/// extracts the `dagger` binary into a staging directory inside
+/// `install_dir` and renames it into place, so a failure at any step leaves
+/// an existing `dagger` untouched.
+async fn install_verified_archive(
+    archive: &[u8],
+    checksums: &str,
+    asset: &str,
+    install_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let expected = expected_sha256(checksums, asset)?;
+    let actual = sha256_hex(archive);
+    anyhow::ensure!(
+        actual == expected,
+        "SHA-256 mismatch for {asset}: checksums.txt lists {expected}, the download is {actual}; refusing to install"
+    );
+
+    let staging = install_dir.join(format!(".paws-dagger-install-{}", std::process::id()));
+    let result = extract_dagger(archive, &staging, install_dir).await;
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    result
+}
+
+async fn extract_dagger(
+    archive: &[u8],
+    staging: &std::path::Path,
+    install_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    tokio::fs::create_dir_all(staging)
+        .await
+        .context("failed to create the dagger staging directory")?;
+    let archive_path = staging.join("dagger.tar.gz");
+    tokio::fs::write(&archive_path, archive)
+        .await
+        .context("failed to write the dagger archive")?;
+    let output = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(staging)
+        .arg("dagger")
+        .output()
+        .await
+        .context("failed to run `tar` to extract dagger")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "failed to extract dagger from its release archive: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+
+    let extracted = staging.join("dagger");
+    let metadata = tokio::fs::symlink_metadata(&extracted)
+        .await
+        .context("the dagger release archive has no `dagger` binary")?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "`dagger` in the release archive is not a regular file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))
+            .await
+            .context("failed to mark dagger executable")?;
+    }
+    let target = install_dir.join("dagger");
+    tokio::fs::rename(&extracted, &target)
+        .await
+        .context("failed to move dagger into the install directory")?;
+    Ok(target)
 }
 
 /// Whether `image` (e.g. `ghcr.io/mbround18/paws-builders/linux-gnu:v0.0.1`)
@@ -1291,12 +1450,15 @@ pub async fn remote_image_exists(image: &str) -> bool {
     // entry point for this check, with its own backoff tuned for
     // existence-checking specifically — going through `core`'s retry too
     // would nest two 4-attempt loops for the same transient failure.
-    core_once(&[
-        "container".into(),
-        "from".into(),
-        format!("--address={image}"),
-        "platform".into(),
-    ])
+    core_once(
+        &[
+            "container".into(),
+            "from".into(),
+            format!("--address={image}"),
+            "platform".into(),
+        ],
+        &[],
+    )
     .await
     .is_ok()
 }
@@ -1362,16 +1524,36 @@ fn redacted_args(args: &[String]) -> String {
         .join(" ")
 }
 
-async fn core_once(args: &[String]) -> Result<String> {
+/// The argv `dagger` is spawned with for the chain `args`: `core
+/// --progress=plain <args>`, or, when `secrets` is non-empty, the same
+/// chain as a dagger shell script (see [`build_secret`]) behind
+/// `--progress=plain -c`. Either way it carries secret *names* only.
+///
+/// # Errors
+/// When `secrets` is non-empty and `args` has no single `docker-build`.
+pub fn dagger_argv(args: &[String], secrets: &[BuildSecret]) -> Result<Vec<String>> {
+    if secrets.is_empty() {
+        return Ok(["core", "--progress=plain"]
+            .into_iter()
+            .map(String::from)
+            .chain(args.iter().cloned())
+            .collect());
+    }
+    Ok(vec![
+        "--progress=plain".to_string(),
+        "-c".to_string(),
+        build_secret::shell_script(args, secrets)?,
+    ])
+}
+
+async fn core_once(args: &[String], secrets: &[BuildSecret]) -> Result<String> {
     // Plain progress, even though nobody watches it: dagger's default
     // non-TTY summary says only `! exit code: 1` for a failed step, so a
     // `paws ci --silent` that failed in `vitest` after a 20-minute build
     // gave no hint which test. The plain log carries each step's output,
     // and `failed_step_output` picks the failed step's lines back out.
     let output = Command::new("dagger")
-        .arg("core")
-        .arg("--progress=plain")
-        .args(args)
+        .args(dagger_argv(args, secrets)?)
         .output()
         .await
         .context("failed to spawn `dagger` CLI - is it installed and on PATH?")?;
@@ -1491,8 +1673,21 @@ fn dagger_error_line(plain_log: &str) -> Option<&str> {
 /// signatures, so a real build/test/lint failure still fails on the first
 /// attempt instead of burning ~21s).
 pub async fn core(args: &[String]) -> Result<String> {
+    core_with_build_secrets(args, &[]).await
+}
+
+/// [`core`] for a `docker-build` chain that mounts Dockerfile build
+/// secrets (`RUN --mount=type=secret,id=ID`). Each secret's variable must
+/// be set in this process's environment; its value reaches the engine
+/// through dagger's own environment, never an argv (see [`build_secret`]).
+/// With no secrets this is exactly [`core`].
+///
+/// # Errors
+/// When a secret's variable is unset or empty, or the pipeline fails.
+pub async fn core_with_build_secrets(args: &[String], secrets: &[BuildSecret]) -> Result<String> {
+    build_secret::check_present(secrets, |name| std::env::var(name).ok())?;
     for attempt in 1..=RETRY_ATTEMPTS {
-        match core_once(args).await {
+        match core_once(args, secrets).await {
             Ok(stdout) => return Ok(stdout),
             Err(err)
                 if attempt < RETRY_ATTEMPTS && is_transient_registry_error(&err.to_string()) =>
@@ -1538,11 +1733,9 @@ pub async fn core(args: &[String]) -> Result<String> {
 /// just tapped for a copy. stdout stays directly inherited: `dagger`'s own
 /// `--progress=plain` output and error text land on stderr, and nothing
 /// here needs to inspect stdout.
-async fn core_streaming_once(args: &[String]) -> Result<(bool, String)> {
+async fn core_streaming_once(args: &[String], secrets: &[BuildSecret]) -> Result<(bool, String)> {
     let mut child = Command::new("dagger")
-        .arg("core")
-        .arg("--progress=plain")
-        .args(args)
+        .args(dagger_argv(args, secrets)?)
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
         .spawn()
@@ -1571,8 +1764,21 @@ async fn core_streaming_once(args: &[String]) -> Result<(bool, String)> {
 }
 
 pub async fn core_streaming(args: &[String]) -> Result<()> {
+    core_streaming_with_build_secrets(args, &[]).await
+}
+
+/// [`core_streaming`] with Dockerfile build secrets; see
+/// [`core_with_build_secrets`].
+///
+/// # Errors
+/// When a secret's variable is unset or empty, or the pipeline fails.
+pub async fn core_streaming_with_build_secrets(
+    args: &[String],
+    secrets: &[BuildSecret],
+) -> Result<()> {
+    build_secret::check_present(secrets, |name| std::env::var(name).ok())?;
     for attempt in 1..=RETRY_ATTEMPTS {
-        let (success, captured_stderr) = core_streaming_once(args).await?;
+        let (success, captured_stderr) = core_streaming_once(args, secrets).await?;
         if success {
             return Ok(());
         }
@@ -1625,6 +1831,47 @@ mod tests {
         for secret in ["ghs_secret", "hunter2", "abc"] {
             assert!(!joined.contains(secret), "{secret} leaked");
         }
+    }
+
+    #[test]
+    fn build_secret_argv_holds_names_and_never_values() {
+        let chain: Vec<String> = [
+            "host",
+            "directory",
+            "--path=.",
+            "docker-build",
+            "--dockerfile=./Dockerfile",
+            "sync",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let value = "probe-value-that-must-not-leak";
+        let secrets = [BuildSecret::parse("probe=env:PAWS_TEST_BUILD_SECRET").unwrap()];
+        // The value is in the environment, exactly as it is at run time, and
+        // still nowhere in what `dagger` is spawned with.
+        let present = |name: &str| (name == "PAWS_TEST_BUILD_SECRET").then(|| value.to_string());
+        build_secret::check_present(&secrets, present).unwrap();
+
+        let spawned = dagger_argv(&chain, &secrets).unwrap();
+        assert_eq!(spawned[..2], ["--progress=plain", "-c"]);
+        assert!(
+            spawned.iter().all(|arg| !arg.contains(value)),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned[2].contains("--secrets $(set-secret probe \"$PAWS_TEST_BUILD_SECRET\")"),
+            "{spawned:?}"
+        );
+        assert!(
+            !spawned[2].contains("--build-args="),
+            "no secret travels as a build arg"
+        );
+
+        // No secrets: the `dagger core` argv, unchanged.
+        let plain = dagger_argv(&chain, &[]).unwrap();
+        assert_eq!(plain[..2], ["core", "--progress=plain"]);
+        assert_eq!(plain[2..], chain[..]);
     }
 
     #[test]
@@ -2369,5 +2616,172 @@ Error: exit code: 3 [traceparent:995ce601c5ede91580cb3f1d1060ef16-13a2553b6e3f2d
         };
         assert_eq!(invocation.module, "./crates/paws-semver");
         assert_eq!(invocation.args, vec!["--branch", "main"]);
+    }
+
+    const LINUX_AMD64: &str = "dagger_v0.21.12_linux_amd64.tar.gz";
+
+    // The real v0.21.12 checksums.txt, trimmed: sha256sum's two-space format.
+    const CHECKSUMS: &str = "\
+bfe036218d3ce8d19b3d46e2c8124e3dd6fc7a7b6c7c1c991c2e249f5bbdee16  dagger_v0.21.12_darwin_amd64.tar.gz
+1c8a2949b461c488506e5e668d6e3a0ff3b90ad588fb151f9a8fe77845bc9d7f  dagger_v0.21.12_linux_amd64.tar.gz
+922a6644d91f1e0db6d86bd3ffd6d4ffe9624c1b776d780198dbd5f4fcb2cf9f  dagger_v0.21.12_linux_arm64.tar.gz
+990ef9cd7050ae1a911f5dc7d4a2a6e511dd665f63935b4d0c2678ba539513c8  dagger_v0.21.12_windows_amd64.zip
+";
+
+    #[test]
+    fn dagger_version_defaults_and_normalizes_pins() {
+        assert_eq!(dagger_version(None), DEFAULT_DAGGER_VERSION);
+        assert_eq!(dagger_version(Some("  ")), DEFAULT_DAGGER_VERSION);
+        assert_eq!(dagger_version(Some("0.18.10")), "v0.18.10");
+        assert_eq!(dagger_version(Some(" v0.18.10 ")), "v0.18.10");
+        assert!(DEFAULT_DAGGER_VERSION.starts_with('v'));
+    }
+
+    #[test]
+    fn dagger_asset_name_maps_rust_platforms_to_dagger_names() {
+        let name = |os, arch| dagger_asset_name("v0.21.12", os, arch).unwrap();
+        assert_eq!(name("linux", "x86_64"), LINUX_AMD64);
+        assert_eq!(
+            name("linux", "aarch64"),
+            "dagger_v0.21.12_linux_arm64.tar.gz"
+        );
+        assert_eq!(name("linux", "arm"), "dagger_v0.21.12_linux_armv7.tar.gz");
+        assert_eq!(
+            name("macos", "aarch64"),
+            "dagger_v0.21.12_darwin_arm64.tar.gz"
+        );
+        assert!(dagger_asset_name("v0.21.12", "windows", "x86_64").is_err());
+        assert!(dagger_asset_name("v0.21.12", "macos", "arm").is_err());
+        assert!(dagger_asset_name("v0.21.12", "linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn expected_sha256_selects_the_exact_asset() {
+        assert_eq!(
+            expected_sha256(CHECKSUMS, LINUX_AMD64).unwrap(),
+            "1c8a2949b461c488506e5e668d6e3a0ff3b90ad588fb151f9a8fe77845bc9d7f"
+        );
+        // sha256sum's `*` binary-mode marker and uppercase hex are accepted.
+        let starred = format!("{}  *{LINUX_AMD64}\n", "AB".repeat(32));
+        assert_eq!(
+            expected_sha256(&starred, LINUX_AMD64).unwrap(),
+            "ab".repeat(32)
+        );
+    }
+
+    #[test]
+    fn expected_sha256_fails_closed() {
+        // Missing entry, including a name that only shares a prefix.
+        assert!(expected_sha256(CHECKSUMS, "dagger_v0.21.12_linux_armv7.tar.gz").is_err());
+        assert!(expected_sha256(CHECKSUMS, "dagger_v0.21.12_linux_amd64.tar").is_err());
+        assert!(expected_sha256("", LINUX_AMD64).is_err());
+        // Malformed digest.
+        let short = format!("abc123  {LINUX_AMD64}\n");
+        assert!(expected_sha256(&short, LINUX_AMD64).is_err());
+        // Two entries that disagree.
+        let conflicting = format!(
+            "{}  {LINUX_AMD64}\n{}  {LINUX_AMD64}\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert!(expected_sha256(&conflicting, LINUX_AMD64).is_err());
+    }
+
+    /// A unique, empty scratch directory under the system temp dir.
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "paws-dagger-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A release-shaped tarball (`LICENSE` + `dagger`) built with `tar`.
+    fn fixture_archive() -> Vec<u8> {
+        let src = scratch_dir("fixture");
+        std::fs::write(src.join("dagger"), b"#!/bin/sh\necho fixture\n").unwrap();
+        std::fs::write(src.join("LICENSE"), b"fixture").unwrap();
+        let archive = src.join("fixture.tar.gz");
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["LICENSE", "dagger"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&archive).unwrap();
+        std::fs::remove_dir_all(&src).unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn install_verified_archive_installs_on_a_matching_checksum() {
+        let archive = fixture_archive();
+        let checksums = format!("{}  {LINUX_AMD64}\n", sha256_hex(&archive));
+        let dir = scratch_dir("install-ok");
+
+        let installed = install_verified_archive(&archive, &checksums, LINUX_AMD64, &dir)
+            .await
+            .unwrap();
+
+        assert_eq!(installed, dir.join("dagger"));
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            b"#!/bin/sh\necho fixture\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Only the binary is left behind: no staging dir, no LICENSE.
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_verified_archive_refuses_a_mismatch_and_keeps_the_old_binary() {
+        let archive = fixture_archive();
+        let tampered = format!("{}  {LINUX_AMD64}\n", "0".repeat(64));
+        let dir = scratch_dir("install-mismatch");
+        std::fs::write(dir.join("dagger"), b"previous").unwrap();
+
+        let err = install_verified_archive(&archive, &tampered, LINUX_AMD64, &dir)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+        assert_eq!(std::fs::read(dir.join("dagger")).unwrap(), b"previous");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_verified_archive_refuses_a_missing_entry() {
+        let archive = fixture_archive();
+        let dir = scratch_dir("install-missing");
+
+        let err = install_verified_archive(
+            &archive,
+            CHECKSUMS,
+            "dagger_v9.9.9_linux_amd64.tar.gz",
+            &dir,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("no entry"), "{err}");
+        assert!(!dir.join("dagger").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

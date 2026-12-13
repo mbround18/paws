@@ -367,11 +367,14 @@ than Docker-based, for the same reason as `paws release`'s own build path (docs/
 Docker-based action runs inside a container, which would put `paws`'s own Dagger/Docker calls
 behind an extra Docker-in-Docker layer. See `actions/paws-up/README.md` for inputs/outputs.
 
-`paws init` (`crates/paws-dagger::install_cli`) runs `dagger`'s own official install script
-(the same one `.github/workflows/ci.yaml`/`release.yaml` already used inline), pinning `BIN_DIR`
-to `$HOME/.local/bin` rather than the script's own default (`./bin`, relative to whatever the
-current directory happens to be — confirmed by reading the script, not assumed) and appending
-that directory to `$GITHUB_PATH` when running inside a GitHub Actions job. It shells to `sh`, not
+`paws init` (`crates/paws-dagger::install_cli`) downloads the `dagger` release archive for the
+host from dagger's GitHub release and checks it against that release's `checksums.txt` before
+extracting it; a mismatch or a missing entry fails closed and leaves any existing `dagger` alone.
+The version is `[tools] dagger` from `paws.toml`, or `paws_dagger::DEFAULT_DAGGER_VERSION`, which
+Renovate bumps through a regex customManager (security review S-11 replaced the unpinned `curl
+https://dl.dagger.io/dagger/install.sh | sh`). The binary goes to `$HOME/.local/bin`, which is
+appended to `$GITHUB_PATH` inside a GitHub Actions job; `ci.yaml` and `release.yaml` install
+dagger the same way, by running `paws init` once `paws` is built. Extraction shells to `tar`, not
 `dagger`/`docker`/`cross`, so it sits outside ADR-0001's scope — it installs the tool that ADR is
 about, it doesn't execute a pipeline.
 
