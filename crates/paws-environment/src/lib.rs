@@ -119,22 +119,67 @@ pub async fn mint_github_app_installation_token(
         .and_then(serde_json::Value::as_u64)
         .context("GitHub's repository-installation response had no \"id\" field")?;
 
-    let access_token: serde_json::Value = auth_headers(client.post(format!(
-        "https://api.github.com/app/installations/{installation_id}/access_tokens"
-    )))
-    .send()
-    .await
-    .context("failed to reach GitHub's installation access-tokens API")?
-    .error_for_status()
-    .context("GitHub rejected the installation access-token request")?
-    .json()
-    .await
-    .context("failed to parse GitHub's installation access-token response")?;
+    let access_tokens_url =
+        format!("https://api.github.com/app/installations/{installation_id}/access_tokens");
+    let request_token = |with_permissions: bool| {
+        auth_headers(client.post(&access_tokens_url))
+            .json(&installation_token_request_body(repo, with_permissions))
+            .send()
+    };
+    let mut response = request_token(true)
+        .await
+        .context("failed to reach GitHub's installation access-tokens API")?;
+    // GitHub answers 422 when the body asks for a permission the App was never
+    // granted. Retry once still scoped to this one repository, but with the
+    // App's own permission set. Never fall back to an unscoped token: that
+    // would cover every repository in the installation.
+    if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        eprintln!(
+            "auth: the GitHub App lacks one of the requested permissions; retrying with the              token scoped to {owner}/{repo} only"
+        );
+        response = request_token(false)
+            .await
+            .context("failed to reach GitHub's installation access-tokens API")?;
+    }
+    let access_token: serde_json::Value = response
+        .error_for_status()
+        .context("GitHub rejected the installation access-token request")?
+        .json()
+        .await
+        .context("failed to parse GitHub's installation access-token response")?;
     access_token
         .get("token")
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
         .context("GitHub's installation access-token response had no \"token\" field")
+}
+
+/// The permissions every `paws` GitHub write needs, and no more: `contents`
+/// for releases, asset uploads, tags and contents-API commits (helm, llms,
+/// docs, semver); `issues` and `pull_requests` for `paws assign`
+/// (and semver's commit-to-PR lookup); `metadata` is always required.
+const INSTALLATION_TOKEN_PERMISSIONS: [(&str, &str); 4] = [
+    ("contents", "write"),
+    ("issues", "write"),
+    ("pull_requests", "write"),
+    ("metadata", "read"),
+];
+
+/// Body for `POST /app/installations/{id}/access_tokens`. It always restricts
+/// the token to `repo` (the bare name, no owner), so a token leaked from one
+/// repository's CI job can't write to its siblings in the same installation.
+/// With `with_permissions`, it also narrows the token to
+/// [`INSTALLATION_TOKEN_PERMISSIONS`].
+fn installation_token_request_body(repo: &str, with_permissions: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({ "repositories": [repo] });
+    if with_permissions {
+        body["permissions"] = INSTALLATION_TOKEN_PERMISSIONS
+            .iter()
+            .map(|(name, level)| ((*name).to_string(), serde_json::json!(level)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    body
 }
 
 /// Resolves a GitHub token for `owner/repo`: mints a fresh GitHub App
@@ -362,6 +407,31 @@ mod tests {
 
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn token_request_is_scoped_to_one_repository_and_minimal_permissions() {
+        let body = installation_token_request_body("paws", true);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "repositories": ["paws"],
+                "permissions": {
+                    "contents": "write",
+                    "issues": "write",
+                    "pull_requests": "write",
+                    "metadata": "read",
+                },
+            })
+        );
+    }
+
+    /// The 422 retry drops `permissions` but must keep `repositories`: an
+    /// unscoped token would cover every repository in the installation.
+    #[test]
+    fn token_request_retry_keeps_the_repository_scope() {
+        let body = installation_token_request_body("paws", false);
+        assert_eq!(body, serde_json::json!({ "repositories": ["paws"] }));
+    }
 
     #[test]
     fn default_tag_author_is_paws_bot() {
