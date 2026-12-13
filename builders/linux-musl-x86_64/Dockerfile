@@ -6,9 +6,15 @@
 # musl cross-gcc from scratch. Built through Dagger, not `docker build`
 # directly — see builders/README.md.
 
-FROM messense/rust-musl-cross:x86_64-musl
+FROM messense/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
 
 WORKDIR /src
+
+# Pick up the base image's OS security fixes (security review S-10). The
+# FROM digest pin means this re-runs whenever Renovate moves that digest.
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
 
 # The base image's stable lags rustc releases by months, and paws uses
 # std APIs newer than it carries (Option::map_or_default, stable 1.97).

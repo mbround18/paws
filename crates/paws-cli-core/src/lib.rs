@@ -291,6 +291,7 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
         apt_packages: options.apt_packages,
         setup: options.setup,
         env: options.env,
+        secret_env: options.secret_env,
         caches: options.caches,
         excludes: options.excludes,
         commands,
@@ -365,14 +366,15 @@ fn resolve_container_options(
     workdir: &str,
     flags: ContainerFlags,
 ) -> anyhow::Result<paws_core::ContainerOptions> {
-    let env = flags
-        .env
-        .iter()
-        .map(|entry| paws_run::parse_env(entry, |name| std::env::var(name).ok()))
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut env = Vec::new();
+    let mut secret_env = Vec::new();
+    for entry in &flags.env {
+        match paws_run::parse_env(entry, |name| std::env::var(name).ok())? {
+            Some(paws_run::EnvVar::Plain(name, value)) => env.push((name, value)),
+            Some(paws_run::EnvVar::Secret(name)) => secret_env.push(name),
+            None => {}
+        }
+    }
     let scope = paws_run::cache_scope(source_dir)?;
     let caches = flags
         .cache
@@ -389,6 +391,7 @@ fn resolve_container_options(
         apt_packages: flags.apt,
         setup: flags.setup,
         env,
+        secret_env,
         caches,
         excludes: flags.exclude,
         export,
@@ -2342,6 +2345,7 @@ pub async fn run_helm(args: HelmArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_lines)]
 pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
     let ReleaseArgs {
+        command,
         target,
         list_targets,
         source,
@@ -2351,9 +2355,16 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         tag,
         prerelease,
         repository,
+        draft,
         no_upload,
         skip_smoke_test,
     } = args;
+
+    match command {
+        Some(ReleaseCommand::Publish(publish)) => return run_release_publish(publish).await,
+        Some(ReleaseCommand::Manifest(manifest)) => return run_release_manifest(manifest).await,
+        None => {}
+    }
 
     // Answered before any other validation so it works with no other flags —
     // it is a query, not a build.
@@ -2466,6 +2477,35 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
 
     let tag = tag
         .ok_or_else(|| anyhow::anyhow!("--tag is required to upload (or set $GITHUB_REF_NAME)"))?;
+    let (client, repository) = release_client(repository).await?;
+    if draft {
+        let release_id = client.get_or_create_draft_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // The draft can't be found by tag, so check the tag's only release
+        // (draft or not) holds the asset — a second one means a split.
+        client.verify_asset_staged(&tag, &archive).await?;
+        println!(
+            "release: uploaded {archive} to draft release {repository}@{tag}; publish it with \
+             `paws release publish --tag {tag}`"
+        );
+    } else {
+        let release_id = client.get_or_create_release(&tag, prerelease).await?;
+        client.upload_asset(release_id, &archive_path).await?;
+        // A successful upload is not the same as a published asset: a
+        // create-race can land it on a duplicate release while this job's own
+        // view stays consistent. Check the release the tag actually resolves to.
+        client.verify_asset_published(&tag, &archive).await?;
+        println!("release: uploaded {archive} to {repository}@{tag}");
+    }
+
+    Ok(())
+}
+
+/// `--repository` (or `$GITHUB_REPOSITORY`) resolved into an authenticated
+/// release client, plus the `owner/repo` string for messages.
+async fn release_client(
+    repository: Option<String>,
+) -> anyhow::Result<(GitHubReleaseClient, String)> {
     let repository = repository
         .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
         .ok_or_else(|| anyhow::anyhow!("--repository is required (or set $GITHUB_REPOSITORY)"))?;
@@ -2473,16 +2513,64 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--repository must be \"owner/repo\", got {repository}"))?;
     let token = paws_environment::resolve_github_token(owner, repo).await?;
-
     let client = GitHubReleaseClient::new(owner.to_string(), repo.to_string(), token);
-    let release_id = client.get_or_create_release(&tag, prerelease).await?;
-    client.upload_asset(release_id, &archive_path).await?;
-    // A successful upload is not the same as a published asset: a
-    // create-race can land it on a duplicate release while this job's own
-    // view stays consistent. Check the release the tag actually resolves to.
-    client.verify_asset_published(&tag, &archive).await?;
-    println!("release: uploaded {archive} to {repository}@{tag}");
+    Ok((client, repository))
+}
 
+/// `--tag`, falling back to `$GITHUB_REF_NAME`.
+fn release_tag(tag: Option<String>) -> anyhow::Result<String> {
+    tag.or_else(|| std::env::var("GITHUB_REF_NAME").ok())
+        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))
+}
+
+/// The manifest `paws release publish` must find: `--expect-release-id`
+/// plus `--expect-assets` (inline JSON, or `@path` to a JSON file). clap
+/// already requires the two together.
+fn expected_release_manifest(
+    release_id: Option<u64>,
+    assets: Option<&str>,
+) -> anyhow::Result<Option<paws_release::ReleaseManifest>> {
+    let (Some(release_id), Some(assets)) = (release_id, assets) else {
+        return Ok(None);
+    };
+    let json = match assets.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --expect-assets file {path}"))?,
+        None => assets.to_string(),
+    };
+    let assets = serde_json::from_str(&json)
+        .context("--expect-assets must be a JSON object of asset name to \"sha256:<hex>\"")?;
+    Ok(Some(paws_release::ReleaseManifest { release_id, assets }))
+}
+
+/// `paws release manifest`: prints the tag's release id and asset digests.
+async fn run_release_manifest(args: ReleaseManifestArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let (client, _repository) = release_client(args.repository).await?;
+    let manifest = client.release_manifest(&tag).await?;
+    println!("{}", serde_json::to_string(&manifest)?);
+    Ok(())
+}
+
+/// `paws release publish`: flips the tag's draft release to published.
+async fn run_release_publish(args: ReleasePublishArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let expected =
+        expected_release_manifest(args.expect_release_id, args.expect_assets.as_deref())?;
+    let (client, repository) = release_client(args.repository).await?;
+    match client
+        .publish_draft_release(&tag, expected.as_ref())
+        .await?
+    {
+        paws_release::PublishOutcome::Published(id) => {
+            println!("release: published draft release {id} for {repository}@{tag}");
+        }
+        paws_release::PublishOutcome::AlreadyPublished(id) => {
+            println!(
+                "release: {repository}@{tag} (release {id}) is already published; nothing to do"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2859,6 +2947,7 @@ pub fn render_llms_txt() -> String {
              CI/CD, separate from the CLI subcommands above — `paws workflow generate` scaffolds \
              a starter workflow using these automatically.\n\n",
         );
+        out.push_str(PAWS_UP_PINNING_NOTE);
         for action in &actions {
             let _ = write!(out, "### {}\n\n", action.id);
             if !action.description.is_empty() {
@@ -2908,6 +2997,15 @@ pub fn render_llms_txt() -> String {
 
     out
 }
+
+/// The llms.txt note on pinning `paws-up`: pinning the action does not pin
+/// the binary, so release pipelines must pin `version` as well.
+const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
+     action code follows `main`, and the binary follows the newest release, \
+     prereleases included. Pinning the action to a commit SHA does *not* pin the \
+     binary — `version` still defaults to `latest`. In any job that holds publish \
+     credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+     and `with: version: <tag>`.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
@@ -2994,6 +3092,7 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         private_key,
         private_key_file,
         repository,
+        permissions,
     } = args;
 
     let client_id = client_id
@@ -3028,12 +3127,55 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
         client_id,
         private_key_pem,
     };
-    let token = paws_environment::mint_github_app_installation_token(&creds, owner, repo).await?;
+    let token_permissions = if permissions.is_empty() {
+        paws_environment::TokenPermissions::AppDefault
+    } else {
+        paws_environment::TokenPermissions::Custom(
+            permissions
+                .iter()
+                .map(|entry| paws_environment::parse_token_permission(entry))
+                .collect::<anyhow::Result<_>>()?,
+        )
+    };
+    let token = paws_environment::mint_github_app_installation_token_with(
+        &creds,
+        owner,
+        repo,
+        &token_permissions,
+    )
+    .await?;
 
+    let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    let output = token_output(&token, in_actions);
+    // The mask goes out before the token, on stderr: the Actions runner reads
+    // workflow commands there too, and stdout must stay exactly the token so
+    // `TOKEN=$(paws auth github-app)` captures nothing else.
+    eprint!("{}", output.stderr);
     eprintln!("auth: minted a GitHub App installation token for {owner}/{repo}");
-    println!("{token}");
+    print!("{}", output.stdout);
 
     Ok(())
+}
+
+/// What `paws auth github-app` writes to each stream.
+struct TokenOutput {
+    /// Exactly the token and a newline, so `$(...)` captures only the token.
+    stdout: String,
+    /// In GitHub Actions, an `::add-mask::` command for the token. Actions
+    /// only masks tokens it issued itself, so without it a call whose stdout
+    /// is not captured would print an App token into the log.
+    stderr: String,
+}
+
+fn token_output(token: &str, in_actions: bool) -> TokenOutput {
+    TokenOutput {
+        stdout: format!("{token}\n"),
+        stderr: if in_actions {
+            format!("::add-mask::{token}\n")
+        } else {
+            String::new()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -3049,6 +3191,17 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_minted_token_is_masked_on_stderr_and_stdout_is_only_the_token() {
+        let in_actions = token_output("ghs_abc", true);
+        assert_eq!(in_actions.stdout, "ghs_abc\n");
+        assert_eq!(in_actions.stderr, "::add-mask::ghs_abc\n");
+
+        let local = token_output("ghs_abc", false);
+        assert_eq!(local.stdout, "ghs_abc\n");
+        assert_eq!(local.stderr, "");
     }
 
     /// Every `CiArgs` field off, for the rejection tests below to override.
@@ -3699,6 +3852,121 @@ mod tests {
     /// `ReleaseArgs.target` is the one field that's genuinely required on
     /// both sides (`target: String` has no clap `default_value` either), so
     /// it's deserialized from `{"target": "x"}` instead of `{}`.
+    /// `paws release publish` is a subcommand of a command that otherwise
+    /// takes only flags; both shapes have to keep parsing.
+    #[test]
+    fn release_parses_both_the_build_flags_and_the_publish_subcommand() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--tag",
+            "v1.0.0",
+            "--draft",
+        ])
+        .expect("build flags still parse");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(args.draft);
+        assert!(args.command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--repository",
+            "octo/repo",
+        ])
+        .expect("publish subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        assert_eq!(publish.tag.as_deref(), Some("v1.0.0"));
+        assert_eq!(publish.repository.as_deref(), Some("octo/repo"));
+    }
+
+    /// `publish --expect-*` takes the manifest `verify` recorded; one flag
+    /// without the other is rejected rather than half-checked.
+    #[test]
+    fn release_publish_expectations_parse_and_require_each_other() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--expect-release-id",
+            "31",
+            "--expect-assets",
+            r#"{"a.zip":"sha256:aa"}"#,
+        ])
+        .expect("publish with expectations parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        let expected =
+            expected_release_manifest(publish.expect_release_id, publish.expect_assets.as_deref())
+                .unwrap()
+                .expect("both flags given");
+        assert_eq!(expected.release_id, 31);
+        assert_eq!(expected.assets["a.zip"], "sha256:aa");
+
+        for lone in [["--expect-release-id", "31"], ["--expect-assets", "{}"]] {
+            let mut command_line = vec!["paws", "release", "publish", "--tag", "v1.0.0"];
+            command_line.extend(lone);
+            assert!(
+                Cli::try_parse_from(command_line).is_err(),
+                "{lone:?} alone must fail"
+            );
+        }
+
+        let cli = Cli::try_parse_from(["paws", "release", "manifest", "--tag", "v1.0.0"])
+            .expect("manifest subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(matches!(args.command, Some(ReleaseCommand::Manifest(_))));
+    }
+
+    #[test]
+    fn expected_assets_are_read_from_a_file_with_at_prefix() {
+        let dir = std::env::temp_dir().join(format!("paws-expect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assets.json");
+        std::fs::write(&path, r#"{"b.zip":"sha256:bb"}"#).unwrap();
+        let expected = expected_release_manifest(Some(7), Some(&format!("@{}", path.display())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected.assets["b.zip"], "sha256:bb");
+        assert!(expected_release_manifest(Some(7), Some("not json")).is_err());
+        assert!(expected_release_manifest(None, None).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The default must not change for existing consumers: no `--draft`
+    /// means a published release, exactly as before.
+    #[test]
+    fn release_is_not_a_draft_by_default() {
+        let release: ReleaseArgs =
+            serde_json::from_str(r#"{"target": "x86_64-unknown-linux-gnu"}"#).unwrap();
+        assert!(!release.draft);
+        assert!(release.command.is_none());
+    }
+
     #[test]
     fn every_tool_args_struct_deserializes_from_an_empty_object() {
         serde_json::from_str::<McpSetupArgs>("{}").expect("McpSetupArgs");

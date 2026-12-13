@@ -20,7 +20,7 @@
 
 use anyhow::{Result, bail};
 pub use paws_core::container::{
-    CacheMount, DEFAULT_EXCLUDES, Export, SOURCE_ROOT, cache_scope, container_path,
+    CacheMount, DEFAULT_EXCLUDES, EnvVar, Export, SOURCE_ROOT, cache_scope, container_path,
     container_workdir, parse_cache, parse_env, parse_export, validate_apt_package, validate_setup,
 };
 use paws_core::{Base, ContainerOptions};
@@ -38,6 +38,8 @@ pub struct RunSpec {
     /// `RUN` layer.
     pub setup: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Host credentials passed through by name as Dagger secrets.
+    pub secret_env: Vec<String>,
     pub caches: Vec<CacheMount>,
     /// Extra patterns left out of the context, beyond `.gitignore`.
     pub excludes: Vec<String>,
@@ -54,6 +56,7 @@ impl RunSpec {
             apt_packages: self.apt_packages.clone(),
             setup: self.setup.clone(),
             env: self.env.clone(),
+            secret_env: self.secret_env.clone(),
             caches: self.caches.clone(),
             excludes: self.excludes.clone(),
             export: self.export.clone(),
@@ -103,6 +106,7 @@ mod tests {
             apt_packages: vec![],
             setup: vec![],
             env: vec![],
+            secret_env: vec![],
             caches: vec![],
             excludes: vec![],
             commands: vec![vec!["cargo".into(), "test".into()]],

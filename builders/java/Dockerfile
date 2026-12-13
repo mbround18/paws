@@ -23,9 +23,15 @@
 # toolchains combined" reason every other `builders/*` image exists (see
 # docs/ROADMAP.md's "How a new stack gets added").
 
-FROM eclipse-temurin:25-jdk-jammy AS jdk25
+FROM eclipse-temurin:25-jdk-jammy@sha256:43d6f1775a0660b561c1c42edfdf8538a89672a040961acb3730c3ccc53c53de AS jdk25
 
-FROM eclipse-temurin:21-jdk-jammy
+FROM eclipse-temurin:21-jdk-jammy@sha256:d8f38a1b0dd10ea48bfdd161614157d29ef6154ca86371446dcd54cadcda8faf
+
+# Pick up the base image's OS security fixes (security review S-10). The
+# FROM digest pin means this re-runs whenever Renovate moves that digest.
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=jdk25 /opt/java/openjdk /usr/lib/jvm/temurin-25-jdk-amd64
 RUN ln -s /opt/java/openjdk /usr/lib/jvm/temurin-21-jdk-amd64
