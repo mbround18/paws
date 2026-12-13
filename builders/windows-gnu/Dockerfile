@@ -3,7 +3,7 @@
 # Builder for x86_64-pc-windows-gnu, via mingw-w64. Built through Dagger, not
 # `docker build` directly — see builders/README.md.
 
-FROM rust:1-bookworm
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
 # `docker-clean` (in every Debian/Ubuntu base image) deletes the .deb archives
 # after each apt run, which would leave the cache mount below permanently
@@ -14,6 +14,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
         > /etc/apt/apt.conf.d/keep-cache && \
     apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         gcc-mingw-w64-x86-64
 
