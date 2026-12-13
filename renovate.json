@@ -181,7 +181,7 @@
     },
     {
       "customType": "regex",
-      "description": "builders/helm installs a pinned Helm release tarball from get.helm.sh, checked against its .sha256sum (security review S-10 replaced the get-helm-3 script fetched from helm's main branch). The version lives in the Dockerfile's HELM_VERSION ARG and in compose.yml's default for the same build arg, so both are tracked together. Held to major 3 by the helm/helm packageRule above.",
+      "description": "builders/helm installs a pinned Helm release tarball from get.helm.sh, checked against per-arch sha256 ARGs pinned in the Dockerfile (security review S-10 replaced the get-helm-3 script fetched from helm's main branch). The version lives in the Dockerfile's HELM_VERSION ARG and in compose.yml's default for the same build arg, so both are tracked together. The HELM_SHA256_* ARGs are not bumped automatically: a bump PR must update them by hand from the release notes, or the build fails closed. Held to major 3 by the helm/helm packageRule above.",
       "managerFilePatterns": [
         "/^builders/helm/Dockerfile$/",
         "/^compose\\.yml$/"
