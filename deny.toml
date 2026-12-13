@@ -9,19 +9,6 @@
 # only with a comment saying why it does not apply here.
 yanked = "deny"
 ignore = [
-    # RUSTSEC-2023-0071 — Marvin Attack, a timing sidechannel in the `rsa`
-    # crate. Reached only via jsonwebtoken -> rsa, which `paws-environment`
-    # uses in exactly one place: signing a GitHub App JWT with RS256
-    # (`github_app_jwt`, using the operator's own private key). The advisory
-    # is about *decryption* timing observable by an attacker who can submit
-    # ciphertexts and measure responses; nothing here decrypts, and no
-    # attacker-controlled input reaches the RSA operation.
-    #
-    # There is no fixed `rsa` release to upgrade to ("No safe upgrade is
-    # available"). Revisit when RustCrypto ships one, or if `paws` ever grows
-    # an RSA decryption path — at which point this entry must be removed, not
-    # re-justified.
-    "RUSTSEC-2023-0071",
     # RUSTSEC-2026-0543 — `chrono` is unmaintained (informational, not a
     # vulnerability). It is pulled in by `rmcp` and `schemars` as well as
     # paws-dagger's single `Utc::now()` timestamp, so dropping our own use
