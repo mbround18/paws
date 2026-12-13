@@ -16,6 +16,13 @@ on:
 permissions:
   contents: read
 
+# One run per tag at a time, never cancelled midway. Two runs for the same tag
+# would upload into the same draft (uploads replace same-named assets), so a
+# second run could swap archives between this run's `verify` and `publish`.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # Dogfooding: `paws ci` (fmt/clippy/build/test) gates the release the same
   # way it gates every other push — a release build never skips its own CI.
@@ -253,6 +260,11 @@ jobs:
   # never published (and, with immutable releases, could not be fixed after).
   verify:
     name: verify the draft release
+    # The draft's id and asset digests as they were when verified; `publish`
+    # refuses to publish if they differ by then.
+    outputs:
+      release-id: ${{ steps.snapshot.outputs.release-id }}
+      assets: ${{ steps.snapshot.outputs.assets }}
     needs: release
     runs-on: ubuntu-latest
     # contents: write although this job only reads: GitHub shows draft
@@ -263,6 +275,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The same binary the release legs used, so `--list-targets` reports the
       # target set this very release was built from rather than a list kept
@@ -272,6 +286,20 @@ jobs:
         with:
           name: paws-bootstrap
           path: bootstrap
+
+      # Recorded before the checks below, so anything that changes the draft
+      # while they run also makes `publish` refuse it.
+      - name: Snapshot the draft (release id + asset digests)
+        id: snapshot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          chmod +x bootstrap/paws
+          manifest="$(./bootstrap/paws release manifest --tag "$RELEASE_TAG")"
+          echo "release-id=$(jq -r '.release_id' <<<"$manifest")" >> "$GITHUB_OUTPUT"
+          echo "assets=$(jq -c '.assets' <<<"$manifest")" >> "$GITHUB_OUTPUT"
 
       - name: Verify every target published
         env:
@@ -304,6 +332,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          EXPECT_RELEASE_ID: ${{ needs.verify.outputs.release-id }}
+          EXPECT_ASSETS: ${{ needs.verify.outputs.assets }}
+        # --expect-*: publish only the release `verify` checked, with the
+        # same asset digests; anything changed since is an error, not a publish.
         run: |
           chmod +x bootstrap/paws
-          ./bootstrap/paws release publish --tag "$RELEASE_TAG"
+          ./bootstrap/paws release publish --tag "$RELEASE_TAG" \
+            --expect-release-id "$EXPECT_RELEASE_ID" \
+            --expect-assets "$EXPECT_ASSETS"

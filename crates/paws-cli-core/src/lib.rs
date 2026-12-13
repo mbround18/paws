@@ -2332,8 +2332,10 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         skip_smoke_test,
     } = args;
 
-    if let Some(ReleaseCommand::Publish(publish)) = command {
-        return run_release_publish(publish).await;
+    match command {
+        Some(ReleaseCommand::Publish(publish)) => return run_release_publish(publish).await,
+        Some(ReleaseCommand::Manifest(manifest)) => return run_release_manifest(manifest).await,
+        None => {}
     }
 
     // Answered before any other validation so it works with no other flags —
@@ -2487,14 +2489,51 @@ async fn release_client(
     Ok((client, repository))
 }
 
+/// `--tag`, falling back to `$GITHUB_REF_NAME`.
+fn release_tag(tag: Option<String>) -> anyhow::Result<String> {
+    tag.or_else(|| std::env::var("GITHUB_REF_NAME").ok())
+        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))
+}
+
+/// The manifest `paws release publish` must find: `--expect-release-id`
+/// plus `--expect-assets` (inline JSON, or `@path` to a JSON file). clap
+/// already requires the two together.
+fn expected_release_manifest(
+    release_id: Option<u64>,
+    assets: Option<&str>,
+) -> anyhow::Result<Option<paws_release::ReleaseManifest>> {
+    let (Some(release_id), Some(assets)) = (release_id, assets) else {
+        return Ok(None);
+    };
+    let json = match assets.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --expect-assets file {path}"))?,
+        None => assets.to_string(),
+    };
+    let assets = serde_json::from_str(&json)
+        .context("--expect-assets must be a JSON object of asset name to \"sha256:<hex>\"")?;
+    Ok(Some(paws_release::ReleaseManifest { release_id, assets }))
+}
+
+/// `paws release manifest`: prints the tag's release id and asset digests.
+async fn run_release_manifest(args: ReleaseManifestArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let (client, _repository) = release_client(args.repository).await?;
+    let manifest = client.release_manifest(&tag).await?;
+    println!("{}", serde_json::to_string(&manifest)?);
+    Ok(())
+}
+
 /// `paws release publish`: flips the tag's draft release to published.
 async fn run_release_publish(args: ReleasePublishArgs) -> anyhow::Result<()> {
-    let tag = args
-        .tag
-        .or_else(|| std::env::var("GITHUB_REF_NAME").ok())
-        .ok_or_else(|| anyhow::anyhow!("--tag is required (or set $GITHUB_REF_NAME)"))?;
+    let tag = release_tag(args.tag)?;
+    let expected =
+        expected_release_manifest(args.expect_release_id, args.expect_assets.as_deref())?;
     let (client, repository) = release_client(args.repository).await?;
-    match client.publish_draft_release(&tag).await? {
+    match client
+        .publish_draft_release(&tag, expected.as_ref())
+        .await?
+    {
         paws_release::PublishOutcome::Published(id) => {
             println!("release: published draft release {id} for {repository}@{tag}");
         }
@@ -3759,6 +3798,69 @@ mod tests {
         };
         assert_eq!(publish.tag.as_deref(), Some("v1.0.0"));
         assert_eq!(publish.repository.as_deref(), Some("octo/repo"));
+    }
+
+    /// `publish --expect-*` takes the manifest `verify` recorded; one flag
+    /// without the other is rejected rather than half-checked.
+    #[test]
+    fn release_publish_expectations_parse_and_require_each_other() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "paws",
+            "release",
+            "publish",
+            "--tag",
+            "v1.0.0",
+            "--expect-release-id",
+            "31",
+            "--expect-assets",
+            r#"{"a.zip":"sha256:aa"}"#,
+        ])
+        .expect("publish with expectations parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        let Some(ReleaseCommand::Publish(publish)) = args.command else {
+            panic!("expected release publish");
+        };
+        let expected =
+            expected_release_manifest(publish.expect_release_id, publish.expect_assets.as_deref())
+                .unwrap()
+                .expect("both flags given");
+        assert_eq!(expected.release_id, 31);
+        assert_eq!(expected.assets["a.zip"], "sha256:aa");
+
+        for lone in [["--expect-release-id", "31"], ["--expect-assets", "{}"]] {
+            let mut command_line = vec!["paws", "release", "publish", "--tag", "v1.0.0"];
+            command_line.extend(lone);
+            assert!(
+                Cli::try_parse_from(command_line).is_err(),
+                "{lone:?} alone must fail"
+            );
+        }
+
+        let cli = Cli::try_parse_from(["paws", "release", "manifest", "--tag", "v1.0.0"])
+            .expect("manifest subcommand parses");
+        let Commands::Release(args) = cli.command else {
+            panic!("expected release");
+        };
+        assert!(matches!(args.command, Some(ReleaseCommand::Manifest(_))));
+    }
+
+    #[test]
+    fn expected_assets_are_read_from_a_file_with_at_prefix() {
+        let dir = std::env::temp_dir().join(format!("paws-expect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("assets.json");
+        std::fs::write(&path, r#"{"b.zip":"sha256:bb"}"#).unwrap();
+        let expected = expected_release_manifest(Some(7), Some(&format!("@{}", path.display())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected.assets["b.zip"], "sha256:bb");
+        assert!(expected_release_manifest(Some(7), Some("not json")).is_err());
+        assert!(expected_release_manifest(None, None).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The default must not change for existing consumers: no `--draft`

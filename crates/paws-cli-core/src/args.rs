@@ -1019,10 +1019,34 @@ pub enum ReleaseCommand {
     /// Publish the draft GitHub Release for a tag (staged by `paws release
     /// --draft`). A no-op if it is already published.
     Publish(ReleasePublishArgs),
+    /// Print the tag's release id and every asset's sha256 digest as JSON
+    /// (`{"release_id": .., "assets": {name: "sha256:.."}}`), to pass back to
+    /// `paws release publish --expect-release-id/--expect-assets`.
+    Manifest(ReleaseManifestArgs),
 }
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ReleasePublishArgs {
+    /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// Refuse to publish unless the tag's release has this id (from
+    /// `paws release manifest`). Requires --expect-assets.
+    #[arg(long, requires = "expect_assets")]
+    pub expect_release_id: Option<u64>,
+    /// Refuse to publish unless the release's assets are exactly these: a
+    /// JSON object of asset name to "sha256:..." digest (the `assets` of
+    /// `paws release manifest`), inline or as `@path` to a file. Requires
+    /// --expect-release-id.
+    #[arg(long, requires = "expect_release_id")]
+    pub expect_assets: Option<String>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleaseManifestArgs {
     /// Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`.
     #[arg(long)]
     pub tag: Option<String>,

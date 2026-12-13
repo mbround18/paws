@@ -172,6 +172,15 @@ Publish the draft GitHub Release for a tag (staged by `paws release --draft`). A
 
 - `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
+- `--expect-release-id` — Refuse to publish unless the tag's release has this id (from `paws release manifest`). Requires --expect-assets
+- `--expect-assets` — Refuse to publish unless the release's assets are exactly these: a JSON object of asset name to "sha256:..." digest (the `assets` of `paws release manifest`), inline or as `@path` to a file. Requires --expect-release-id
+
+## paws release manifest
+
+Print the tag's release id and every asset's sha256 digest as JSON (`{"release_id": .., "assets": {name: "sha256:.."}}`), to pass back to `paws release publish --expect-release-id/--expect-assets`
+
+- `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME`
+- `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 
 ## paws mcp
 
