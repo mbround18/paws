@@ -300,6 +300,10 @@ jobs:
           manifest="$(./bootstrap/paws release manifest --tag "$RELEASE_TAG")"
           echo "release-id=$(jq -r '.release_id' <<<"$manifest")" >> "$GITHUB_OUTPUT"
           echo "assets=$(jq -c '.assets' <<<"$manifest")" >> "$GITHUB_OUTPUT"
+          # verify-release.sh checks each downloaded archive's sha256 against
+          # this snapshot, so the gate tests the bytes `publish` will release.
+          printf '%s\n' "$manifest" > "$RUNNER_TEMP/release-manifest.json"
+          echo "RELEASE_MANIFEST=$RUNNER_TEMP/release-manifest.json" >> "$GITHUB_ENV"
 
       - name: Verify every target published
         env:
