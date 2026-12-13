@@ -291,6 +291,7 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
         apt_packages: options.apt_packages,
         setup: options.setup,
         env: options.env,
+        secret_env: options.secret_env,
         caches: options.caches,
         excludes: options.excludes,
         commands,
@@ -365,14 +366,15 @@ fn resolve_container_options(
     workdir: &str,
     flags: ContainerFlags,
 ) -> anyhow::Result<paws_core::ContainerOptions> {
-    let env = flags
-        .env
-        .iter()
-        .map(|entry| paws_run::parse_env(entry, |name| std::env::var(name).ok()))
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut env = Vec::new();
+    let mut secret_env = Vec::new();
+    for entry in &flags.env {
+        match paws_run::parse_env(entry, |name| std::env::var(name).ok())? {
+            Some(paws_run::EnvVar::Plain(name, value)) => env.push((name, value)),
+            Some(paws_run::EnvVar::Secret(name)) => secret_env.push(name),
+            None => {}
+        }
+    }
     let scope = paws_run::cache_scope(source_dir)?;
     let caches = flags
         .cache
@@ -389,6 +391,7 @@ fn resolve_container_options(
         apt_packages: flags.apt,
         setup: flags.setup,
         env,
+        secret_env,
         caches,
         excludes: flags.exclude,
         export,
@@ -3006,9 +3009,21 @@ pub async fn run_auth_github_app(args: GithubAppLoginArgs) -> anyhow::Result<()>
     let token = paws_environment::mint_github_app_installation_token(&creds, owner, repo).await?;
 
     eprintln!("auth: minted a GitHub App installation token for {owner}/{repo}");
-    println!("{token}");
+    let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    print!("{}", token_stdout(&token, in_actions));
 
     Ok(())
+}
+
+/// What `paws auth github-app` prints. In GitHub Actions the token is masked
+/// first: Actions only masks tokens it issued itself, so a call whose stdout
+/// is not captured would otherwise print an App token into the log.
+fn token_stdout(token: &str, in_actions: bool) -> String {
+    if in_actions {
+        format!("::add-mask::{token}\n{token}\n")
+    } else {
+        format!("{token}\n")
+    }
 }
 
 #[cfg(test)]
@@ -3024,6 +3039,15 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_minted_token_is_masked_before_it_is_printed_in_github_actions() {
+        assert_eq!(
+            token_stdout("ghs_abc", true),
+            "::add-mask::ghs_abc\nghs_abc\n"
+        );
+        assert_eq!(token_stdout("ghs_abc", false), "ghs_abc\n");
     }
 
     /// Every `CiArgs` field off, for the rejection tests below to override.

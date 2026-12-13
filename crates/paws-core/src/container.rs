@@ -50,6 +50,8 @@ pub struct ContainerOptions {
     /// `RUN` layer.
     pub setup: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Credentials passed through from the host by name (see [`EnvVar::Secret`]).
+    pub secret_env: Vec<String>,
     pub caches: Vec<CacheMount>,
     /// Extra patterns left out of the context, beyond `.gitignore`.
     pub excludes: Vec<String>,
@@ -95,6 +97,9 @@ impl ContainerOptions {
         }
         for (name, value) in &self.env {
             pipeline = pipeline.env(name, value);
+        }
+        for name in &self.secret_env {
+            pipeline = pipeline.secret_env(name);
         }
         Ok(pipeline)
     }
@@ -264,14 +269,38 @@ pub fn parse_export(entry: &str, workdir: &str, host_base: &Path) -> Result<Expo
     })
 }
 
+/// One resolved `--env` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvVar {
+    /// Set as a plain variable: the value is part of the `dagger core` argv
+    /// and of the step's cache key.
+    Plain(String, String),
+    /// A credential passed through from the host by name. It becomes a Dagger
+    /// secret read from the `dagger` process's own environment, so the value
+    /// never appears in argv, cache keys, traces or error messages.
+    Secret(String),
+}
+
+/// Whether a host variable passed through by bare name looks like a
+/// credential and so travels as a Dagger secret.
+///
+/// Only credential-looking names are routed that way: Dagger scrubs a
+/// secret's value from step output and leaves it out of the cache key, which
+/// would turn a plain knob like `CI=true` or `RUSTFLAGS` into `***` in
+/// `paws run`'s stdout and stop a changed value from invalidating the cache.
+pub fn is_credential_name(name: &str) -> bool {
+    const MARKERS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"];
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("GH_APP_") || MARKERS.iter().any(|marker| upper.contains(marker))
+}
+
 /// Parses one `--env` entry. `NAME=value` sets a value; a bare `NAME` passes
 /// the host's value through (`lookup`), and is skipped when the host has none,
 /// so one invocation can forward optional knobs like `CARGO_BUILD_JOBS`
-/// without every caller having to set them.
-pub fn parse_env(
-    entry: &str,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Result<Option<(String, String)>> {
+/// without every caller having to set them. A bare name that
+/// [looks like a credential](is_credential_name) is passed as
+/// [`EnvVar::Secret`] instead of by value.
+pub fn parse_env(entry: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Option<EnvVar>> {
     let (name, value) = match entry.split_once('=') {
         Some((name, value)) => (name, Some(value.to_string())),
         None => (entry, None),
@@ -282,9 +311,16 @@ pub fn parse_env(
     if !valid_name {
         bail!("--env {entry:?}: {name:?} is not an environment variable name");
     }
-    Ok(value
-        .or_else(|| lookup(name))
-        .map(|value| (name.to_string(), value)))
+    if let Some(value) = value {
+        return Ok(Some(EnvVar::Plain(name.to_string(), value)));
+    }
+    Ok(lookup(name).map(|value| {
+        if is_credential_name(name) {
+            EnvVar::Secret(name.to_string())
+        } else {
+            EnvVar::Plain(name.to_string(), value)
+        }
+    }))
 }
 
 /// Parses one `--cache` entry: `PATH` or `NAME=PATH`.
@@ -536,19 +572,78 @@ mod tests {
         let host = |name: &str| (name == "CARGO_BUILD_JOBS").then(|| "4".to_string());
         assert_eq!(
             parse_env("CI=true", host).unwrap(),
-            Some(("CI".into(), "true".into()))
+            Some(EnvVar::Plain("CI".into(), "true".into()))
         );
         assert_eq!(
             parse_env("CARGO_BUILD_JOBS", host).unwrap(),
-            Some(("CARGO_BUILD_JOBS".into(), "4".into()))
+            Some(EnvVar::Plain("CARGO_BUILD_JOBS".into(), "4".into()))
         );
         assert_eq!(parse_env("UNSET_ON_HOST", host).unwrap(), None);
         assert_eq!(
             parse_env("FLAGS=-D warnings=x", host).unwrap(),
-            Some(("FLAGS".into(), "-D warnings=x".into()))
+            Some(EnvVar::Plain("FLAGS".into(), "-D warnings=x".into()))
         );
         assert!(parse_env("1BAD=x", host).is_err());
         assert!(parse_env("=x", host).is_err());
+    }
+
+    #[test]
+    fn a_bare_credential_name_is_passed_as_a_secret_not_by_value() {
+        let host = |_: &str| Some("hunter2".to_string());
+        for name in [
+            "GITHUB_TOKEN",
+            "NPM_AUTH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "SMTP_PASSWD",
+            "SSH_PRIVATE_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GH_APP_ID",
+        ] {
+            assert_eq!(
+                parse_env(name, host).unwrap(),
+                Some(EnvVar::Secret(name.into())),
+                "{name}"
+            );
+        }
+        // Unset on the host: still skipped, so dagger is never asked for a
+        // secret it cannot read.
+        assert_eq!(parse_env("GITHUB_TOKEN", |_| None).unwrap(), None);
+        // A literal is the caller's own choice and keeps the plain path.
+        assert_eq!(
+            parse_env("GITHUB_TOKEN=literal", host).unwrap(),
+            Some(EnvVar::Plain("GITHUB_TOKEN".into(), "literal".into()))
+        );
+        // Plain knobs keep their value in the cache key and in stdout.
+        assert_eq!(
+            parse_env("RUSTFLAGS", host).unwrap(),
+            Some(EnvVar::Plain("RUSTFLAGS".into(), "hunter2".into()))
+        );
+    }
+
+    #[test]
+    fn open_passes_secret_env_by_name_only() {
+        let options = ContainerOptions {
+            secret_env: vec!["GITHUB_TOKEN".into()],
+            ..Default::default()
+        };
+        let args = options
+            .open("/host/repo", &Base::Image("rust:1-bookworm"))
+            .unwrap()
+            .stdout();
+        let at = args
+            .iter()
+            .position(|a| a == "with-secret-variable")
+            .expect("a secret variable");
+        assert_eq!(
+            &args[at..at + 3],
+            [
+                "with-secret-variable",
+                "--name=GITHUB_TOKEN",
+                "--secret=env:GITHUB_TOKEN"
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "with-env-variable"));
     }
 
     #[test]
