@@ -1000,6 +1000,8 @@ pub struct ReleaseArgs {
     /// instead of uploading into a published release. Needed for repos with
     /// immutable releases, which reject assets added after publishing:
     /// upload every target with --draft, then run `paws release publish`.
+    /// A tag whose release is already published is an error: it is
+    /// immutable, so cut a new tag rather than re-uploading.
     #[arg(long)]
     #[serde(default)]
     pub draft: bool,

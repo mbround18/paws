@@ -502,10 +502,22 @@ struct DuplicateCleanup {
 /// leftovers of a create-race and losing them loses nothing. A duplicate
 /// that holds assets, or is already published, is not deleted and is an
 /// error instead, because picking one would drop someone's uploads.
+///
+/// The kept release must itself still be a draft. Uploading clobbers
+/// same-named assets, so reusing a published release would replace live
+/// downloads before `verify` ever ran; a published release is immutable, and
+/// the fix is a new tag, not a re-upload.
 fn plan_duplicate_cleanup(releases: &[ReleaseRef], tag: &str) -> Result<Option<DuplicateCleanup>> {
-    let Some(keep) = releases.iter().map(|release| release.id).min() else {
+    let Some(kept) = releases.iter().min_by_key(|release| release.id) else {
         return Ok(None);
     };
+    let keep = kept.id;
+    if !kept.draft {
+        anyhow::bail!(
+            "release {keep} for tag {tag} is already published; a release is immutable once \
+             published, so `--draft` will not upload into it. Cut a new tag instead."
+        );
+    }
     let (delete, blocking): (Vec<&ReleaseRef>, Vec<&ReleaseRef>) = releases
         .iter()
         .filter(|release| release.id != keep)
@@ -575,6 +587,18 @@ fn manifest_from_assets(release_id: u64, assets: &[serde_json::Value]) -> Result
 /// checked. Any difference — another release, an asset added, removed or
 /// replaced — is an error listing what changed.
 fn check_manifest(expected: &ReleaseManifest, actual: &ReleaseManifest) -> Result<()> {
+    let problems = manifest_differences(expected, actual);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the release changed since it was verified, refusing to publish it: {}",
+        problems.join("; ")
+    )
+}
+
+/// Every way `actual` differs from `expected`, one line each.
+fn manifest_differences(expected: &ReleaseManifest, actual: &ReleaseManifest) -> Vec<String> {
     let mut problems = Vec::new();
     if expected.release_id != actual.release_id {
         problems.push(format!(
@@ -596,11 +620,34 @@ fn check_manifest(expected: &ReleaseManifest, actual: &ReleaseManifest) -> Resul
             problems.push(format!("{name} was added"));
         }
     }
+    problems
+}
+
+/// Checks the release re-read after the publish `PATCH`: it must be the
+/// release that was published (`id`), no longer a draft, and — when
+/// `expected` is given — carry exactly the verified asset digests. Any
+/// difference is an error, so a publish that went wrong is a red job.
+fn check_published_release(
+    id: u64,
+    release: &serde_json::Value,
+    expected: Option<(&ReleaseManifest, &ReleaseManifest)>,
+) -> Result<()> {
+    let mut problems = Vec::new();
+    match release.get("id").and_then(serde_json::Value::as_u64) {
+        Some(now) if now == id => {}
+        now => problems.push(format!("release id is {now:?}, expected {id}")),
+    }
+    if release.get("draft").and_then(serde_json::Value::as_bool) != Some(false) {
+        problems.push("it is still a draft".to_string());
+    }
+    if let Some((expected, actual)) = expected {
+        problems.extend(manifest_differences(expected, actual));
+    }
     if problems.is_empty() {
         return Ok(());
     }
     anyhow::bail!(
-        "the release changed since it was verified, refusing to publish it: {}",
+        "release {id} was published, but re-reading it does not match: {}",
         problems.join("; ")
     )
 }
@@ -776,10 +823,11 @@ impl GitHubReleaseClient {
     ///
     /// The lookup lists releases instead of using `GET /releases/tags/{tag}`,
     /// which never returns drafts: the second matrix leg would otherwise miss
-    /// the first leg's draft and create another. An existing release for the
-    /// tag is reused whether it is a draft or not, lowest id first — the same
-    /// rule `converge_on_one_release` uses —
-    /// so a re-run against an already-published tag still behaves as before.
+    /// the first leg's draft and create another. An existing draft for the
+    /// tag is reused, lowest id first — the same rule
+    /// `converge_on_one_release` uses. A tag whose release is already
+    /// published is an error rather than a reuse (see
+    /// [`plan_duplicate_cleanup`]): uploading would replace live assets.
     pub async fn get_or_create_draft_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
         self.get_or_create_release_as(tag, prerelease, true).await
     }
@@ -1073,6 +1121,10 @@ impl GitHubReleaseClient {
     /// taken when the draft was verified), the release's id and every
     /// asset's digest are re-read immediately before the PATCH and must
     /// match it exactly; otherwise nothing is published.
+    ///
+    /// After the PATCH the release is re-read and must be published, under
+    /// the same id, with (given `expected`) the same asset digests; anything
+    /// else is an error.
     pub async fn publish_draft_release(
         &self,
         tag: &str,
@@ -1101,7 +1153,34 @@ impl GitHubReleaseClient {
             let text = response.text().await.unwrap_or_default();
             anyhow::bail!("failed to publish release {id} for tag {tag}: {status}: {text}");
         }
+        self.confirm_published(id, expected).await?;
         Ok(PublishOutcome::Published(id))
+    }
+
+    /// Re-reads release `id` after publishing it; see
+    /// [`check_published_release`].
+    async fn confirm_published(&self, id: u64, expected: Option<&ReleaseManifest>) -> Result<()> {
+        let url = format!("{}/releases/{id}", self.api_base());
+        let response = self
+            .auth_headers(self.client.get(&url))
+            .send()
+            .await
+            .context("failed to re-read the published release")?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "unexpected status re-reading published release {id}: {}",
+                response.status()
+            );
+        }
+        let release: serde_json::Value = response
+            .json()
+            .await
+            .context("failed to parse the published release")?;
+        let actual = match expected {
+            Some(_) => Some(manifest_from_assets(id, &self.list_assets(id).await?)?),
+            None => None,
+        };
+        check_published_release(id, &release, expected.zip(actual.as_ref()))
     }
 
     /// The id and asset digests of the tag's only release (draft or not), for
@@ -2210,6 +2289,8 @@ mod tests {
                     {"id": 31, "tag_name": "v1.0.0-rc.1", "draft": true, "prerelease": true}
                 ]),
                 serde_json::json!({"id": 31, "draft": false, "prerelease": true}),
+                // re-read after the PATCH
+                serde_json::json!({"id": 31, "draft": false, "prerelease": true}),
             ],
         ));
 
@@ -2227,6 +2308,7 @@ mod tests {
             "prerelease must be left as the draft had it: {}",
             requests[1]
         );
+        assert!(requests[2].starts_with("GET /repos/octo/repo/releases/31 "));
     }
 
     #[tokio::test]
@@ -2343,6 +2425,52 @@ mod tests {
             "an empty draft is not a blocker: {error}"
         );
         assert!(error.contains("keeping 5"), "{error}");
+    }
+
+    /// `--draft` must never reuse a published release: uploading clobbers
+    /// its live assets before `verify` runs.
+    #[test]
+    fn draft_mode_refuses_a_published_release_for_the_tag() {
+        for releases in [
+            vec![release(5, false, 3)],
+            vec![release(5, false, 3), release(6, true, 0)],
+        ] {
+            let error = plan_duplicate_cleanup(&releases, "v1.0.0")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("release 5 for tag v1.0.0 is already published"),
+                "{error}"
+            );
+            assert!(error.contains("immutable once published"), "{error}");
+            assert!(error.contains("new tag"), "{error}");
+        }
+    }
+
+    /// Fixture: the listing shows the tag already published. The draft
+    /// lookup errors after that one GET — no create, no delete, so nothing
+    /// can be uploaded into the live release.
+    #[tokio::test]
+    async fn draft_create_stops_at_a_published_release() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": false, "assets": [{"id": 1}]},
+            ])],
+        ));
+
+        let error = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("release 31 for tag v1.0.0 is already published"),
+            "{error}"
+        );
+        assert_eq!(server.await.unwrap().len(), 1, "nothing after the listing");
     }
 
     #[test]
@@ -2469,6 +2597,9 @@ mod tests {
                 serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
                 serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
                 serde_json::json!({"id": 31, "draft": false}),
+                // re-read after the PATCH: published, same digests
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
             ],
         ));
 
@@ -2480,5 +2611,79 @@ mod tests {
         assert_eq!(outcome, PublishOutcome::Published(31));
         let requests = server.await.unwrap();
         assert!(requests[2].starts_with("PATCH /repos/octo/repo/releases/31 "));
+        assert!(requests[3].starts_with("GET /repos/octo/repo/releases/31 "));
+        assert!(requests[4].starts_with("GET /repos/octo/repo/releases/31/assets"));
+    }
+
+    // --- post-publish re-read -------------------------------------------------
+
+    #[test]
+    fn a_published_release_with_the_verified_digests_passes_the_re_read() {
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        check_published_release(
+            31,
+            &serde_json::json!({"id": 31, "draft": false}),
+            Some((&verified, &verified.clone())),
+        )
+        .unwrap();
+        check_published_release(31, &serde_json::json!({"id": 31, "draft": false}), None).unwrap();
+    }
+
+    #[test]
+    fn every_post_publish_mismatch_is_named() {
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let now = manifest(31, &[("a.zip", "sha256:a2")]);
+        let error = check_published_release(
+            31,
+            &serde_json::json!({"id": 32, "draft": true}),
+            Some((&verified, &now)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("release id is Some(32), expected 31"),
+            "{error}"
+        );
+        assert!(error.contains("still a draft"), "{error}");
+        assert!(
+            error.contains("a.zip changed from sha256:aa to sha256:a2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_re_read_without_a_draft_flag_is_not_taken_as_published() {
+        let error = check_published_release(31, &serde_json::json!({"id": 31}), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still a draft"), "{error}");
+    }
+
+    /// The PATCH reported success, but the re-read shows a swapped asset:
+    /// the publish step must fail loudly instead of reporting success.
+    #[tokio::test]
+    async fn publish_fails_when_the_re_read_release_differs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!([{"id": 3, "name": "a.zip", "digest": "sha256:swapped"}]),
+            ],
+        ));
+
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let error = client_for(addr)
+            .publish_draft_release("v1.0.0", Some(&verified))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("release 31 was published"), "{error}");
+        assert!(error.contains("a.zip changed"), "{error}");
+        assert_eq!(server.await.unwrap().len(), 5);
     }
 }
