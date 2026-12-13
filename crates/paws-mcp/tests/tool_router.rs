@@ -136,6 +136,63 @@ async fn run_refuses_host_paths_outside_the_servers_directory() {
 }
 
 #[tokio::test]
+async fn docker_refuses_context_and_dockerfile_outside_the_servers_directory() {
+    let (client, _server_task) = connect().await;
+
+    for arguments in [
+        serde_json::json!({"context": ".."}),
+        serde_json::json!({"dockerfile": "/etc/passwd"}),
+        serde_json::json!({"context": ".", "dockerfile": "../../Dockerfile"}),
+    ] {
+        let err = client
+            .call_tool(
+                CallToolRequestParams::new("docker")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .expect_err("a docker path outside the server's directory should be refused");
+        let message = format!("{err}");
+        assert!(
+            message.contains("outside the MCP server's working directory"),
+            "got: {message}"
+        );
+    }
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn run_and_ci_refuse_bare_env_names() {
+    let (client, _server_task) = connect().await;
+
+    for (tool, arguments) in [
+        (
+            "run",
+            serde_json::json!({"env": ["GH_APP_PRIVATE_KEY"], "command": ["true"]}),
+        ),
+        (
+            "ci",
+            serde_json::json!({"toolchain": "rust", "env": ["OK=1", "GITHUB_TOKEN"]}),
+        ),
+    ] {
+        let err = client
+            .call_tool(
+                CallToolRequestParams::new(tool)
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .expect_err("a bare --env name should be refused over MCP");
+        let message = format!("{err}");
+        assert!(
+            message.contains("NAME=value literals only"),
+            "{tool}: got: {message}"
+        );
+    }
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
 async fn calling_an_unknown_tool_fails_cleanly() {
     let (client, _server_task) = connect().await;
 

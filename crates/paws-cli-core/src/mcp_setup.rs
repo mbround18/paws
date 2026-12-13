@@ -12,13 +12,16 @@ const SERVER_NAME: &str = "paws";
 /// A bare `"paws"` would be looked up on `PATH` when the client launches it,
 /// and a `PATH` with a repo-local entry (`./bin`, `node_modules/.bin`, a
 /// direnv `PATH_add`) would let a cloned repo's own `paws` run as the server.
+///
+/// Deliberately not canonicalized: `current_exe` is already absolute, and
+/// following its symlinks would pin a version-specific install directory
+/// (a Homebrew Cellar or mise install path) that disappears on upgrade,
+/// where the stable symlink a package manager maintains keeps working.
 fn server_command() -> String {
-    std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_or_else(
-            |_| "paws".to_string(),
-            |exe| exe.to_string_lossy().into_owned(),
-        )
+    std::env::current_exe().map_or_else(
+        |_| "paws".to_string(),
+        |exe| exe.to_string_lossy().into_owned(),
+    )
 }
 
 fn server_entry() -> serde_json::Value {
@@ -193,7 +196,8 @@ mod tests {
         );
         assert_eq!(
             std::path::Path::new(command),
-            std::env::current_exe().unwrap().canonicalize().unwrap()
+            std::env::current_exe().unwrap(),
+            "the path is used as is, not canonicalized to a versioned install dir"
         );
         assert_eq!(entry["args"], serde_json::json!(["mcp", "serve"]));
         assert_eq!(entry.as_object().unwrap().len(), 2);

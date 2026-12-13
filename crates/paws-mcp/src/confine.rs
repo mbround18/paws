@@ -33,6 +33,32 @@ pub fn ensure_within(root: &Path, candidate: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The directory to confine host paths to: `cwd`, canonicalized. Refused when
+/// it is the filesystem root or `home` (the user's home directory), where
+/// confinement would still hand a caller `~/.ssh`, `~/.config` and every
+/// other project, and where an omitted `--source` would ship all of it into a
+/// container.
+pub fn server_root(
+    cwd: std::io::Result<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let root = cwd.and_then(|dir| dir.canonicalize()).map_err(|e| {
+        format!("the MCP server could not determine its working directory ({e}), so it refuses host paths")
+    })?;
+    let is_home = home
+        .and_then(|home| home.canonicalize().ok())
+        .is_some_and(|home| home == root);
+    if root.parent().is_none() || is_home {
+        return Err(format!(
+            "the MCP server was started in {}, which is too broad to confine host paths to; \
+             start `paws mcp serve` from a project directory (configure the MCP client's \
+             working directory, or `cd` into the project first)",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
 /// The host half of an `--export CONTAINER_PATH=HOST_PATH` entry, if the
 /// entry has one. A malformed entry is left for `parse_export` to reject.
 pub fn export_destination(entry: &str) -> Option<&str> {
@@ -138,6 +164,47 @@ mod tests {
         assert!(ensure_within(&root, "link/../escaped").is_err());
         assert!(ensure_within(&root, "dangling").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn server_root_accepts_a_project_directory() {
+        let dir = scratch("server-root");
+        let root = dir.join("root");
+        assert_eq!(server_root(Ok(root.clone()), Some(dir.clone())), Ok(root));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn server_root_refuses_the_filesystem_root() {
+        let err = server_root(Ok(PathBuf::from("/")), None).unwrap_err();
+        assert!(
+            err.contains("start `paws mcp serve` from a project directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn server_root_refuses_the_home_directory() {
+        let dir = scratch("server-root-home");
+        let home = dir.join("root");
+        let err = server_root(Ok(home.clone()), Some(home)).unwrap_err();
+        assert!(
+            err.contains("start `paws mcp serve` from a project directory"),
+            "{err}"
+        );
+        // Also through a non-canonical spelling of the same directory.
+        let err = server_root(Ok(dir.join("root/nested/..")), Some(dir.join("root"))).unwrap_err();
+        assert!(err.contains("too broad"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn server_root_reports_an_unreadable_working_directory() {
+        let err = server_root(Err(std::io::Error::other("gone")), None).unwrap_err();
+        assert!(
+            err.contains("could not determine its working directory"),
+            "{err}"
+        );
     }
 
     #[test]
