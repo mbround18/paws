@@ -5,9 +5,15 @@
 # (a separate base image, not an add-on package, since musl cross toolchains
 # are built per-arch, not shared like glibc's cross-gcc packages are).
 
-FROM messense/rust-musl-cross:aarch64-musl
+FROM messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
 
 WORKDIR /src
+
+# Pick up the base image's OS security fixes (security review S-10). The
+# FROM digest pin means this re-runs whenever Renovate moves that digest.
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
 
 # The base image's stable lags rustc releases by months, and paws uses
 # std APIs newer than it carries (Option::map_or_default, stable 1.97).

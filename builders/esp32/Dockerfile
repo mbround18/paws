@@ -21,7 +21,7 @@
 # docs/ROADMAP.md's builder-image policy — plain `rust:1-bookworm` has none
 # of espup's Xtensa toolchain, libclang, or Python.
 
-FROM rust:1-bookworm
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
 ARG ESPUP_VERSION=0.15.1
 
@@ -34,6 +34,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' \
         > /etc/apt/apt.conf.d/keep-cache && \
     apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libclang-dev clang python3 python3-pip curl ca-certificates git
 

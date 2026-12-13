@@ -191,6 +191,14 @@ pub fn prebuilt_image_candidate(builder_dir: &str, version: &str) -> String {
     format!("ghcr.io/mbround18/paws-builders:{name}-{version}")
 }
 
+/// `RUSTC_WRAPPER` for every release build: empty, which cargo reads as "no
+/// wrapper" even over a `build.rustc-wrapper` in the source's own
+/// `.cargo/config.toml`. Release binaries are never built from cached
+/// compiler output (sccache or otherwise), whatever `SCCACHE_*` the host
+/// has set; Dagger passes no host environment in anyway, and this keeps a
+/// wrapper from arriving through the source tree or the image instead.
+const NO_RUSTC_WRAPPER: &str = "";
+
 /// Builds the `dagger core` chain that cross-compiles one release target and
 /// exports the binary — split out as a pure function so the step *order* is
 /// testable without a Dagger engine.
@@ -212,6 +220,7 @@ fn cross_build_pipeline_args(
     paws_core::Pipeline::from_image(prebuilt)
         .mount("/src", request.source_dir)
         .workdir("/src")
+        .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
         .exec([
             "cargo",
@@ -321,6 +330,7 @@ pub async fn build_binary_local(
     let args = paws_core::Pipeline::from_host_dockerfile(&local_builder_dir.to_string_lossy())
         .mount("/src", request.source_dir)
         .workdir("/src")
+        .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
         .exec([
             "cargo",
@@ -412,17 +422,269 @@ pub async fn package_zip(working_dir: &Path, archive_path: &Path, files: &[Strin
     Ok(())
 }
 
-/// Release ids in a `GET /releases` payload whose `tag_name` is `tag`.
+/// One release in a `GET /releases` listing, reduced to what the
+/// duplicate-detection and draft rules decide on. Parsed by a pure function
+/// so those rules are testable without standing up a fixture server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseRef {
+    id: u64,
+    draft: bool,
+    /// How many assets the listing shows on it. Only used to tell an empty
+    /// duplicate draft (safe to delete) from one that holds uploads.
+    assets: usize,
+}
+
+/// Every release in a `GET /releases` payload whose `tag_name` is `tag`,
+/// drafts included.
 ///
-/// Split out as a pure function so the duplicate-detection rule is testable
-/// without standing up a fixture server.
-fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
+/// The listing is the only way to find a draft by tag: `GET
+/// /releases/tags/{tag}` returns only published releases, so a draft is a
+/// 404 there even though it exists. Listing drafts needs push access.
+fn release_refs_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<ReleaseRef> {
     body.as_array()
         .into_iter()
         .flatten()
         .filter(|release| release.get("tag_name").and_then(serde_json::Value::as_str) == Some(tag))
-        .filter_map(|release| release.get("id").and_then(serde_json::Value::as_u64))
+        .filter_map(|release| {
+            let id = release.get("id").and_then(serde_json::Value::as_u64)?;
+            let draft = release
+                .get("draft")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let assets = release
+                .get("assets")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            Some(ReleaseRef { id, draft, assets })
+        })
         .collect()
+}
+
+/// What `paws release publish` should do for a tag, given every release
+/// that points at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishTarget {
+    /// Flip this draft to published.
+    Draft(u64),
+    /// Already published; nothing to do.
+    AlreadyPublished(u64),
+}
+
+/// Picks the release `paws release publish` acts on. A lone draft is
+/// published; a lone published release is a no-op, so re-running the
+/// publish step is safe. Anything else is an error rather than a guess:
+/// no release means the upload legs never ran, and more than one means a
+/// create-race split the assets, which the verify gate should have stopped.
+fn select_release_to_publish(releases: &[ReleaseRef], tag: &str) -> Result<PublishTarget> {
+    match releases {
+        [] => anyhow::bail!(
+            "no release (draft or published) found for tag {tag}; run `paws release --draft \
+             --tag {tag}` for each target first"
+        ),
+        [only] if only.draft => Ok(PublishTarget::Draft(only.id)),
+        [only] => Ok(PublishTarget::AlreadyPublished(only.id)),
+        many => {
+            let ids: Vec<u64> = many.iter().map(|r| r.id).collect();
+            anyhow::bail!(
+                "{} releases point at tag {tag} ({ids:?}); refusing to publish one of them. \
+                 Remove the duplicates so exactly one release holds every asset, then re-run.",
+                many.len()
+            )
+        }
+    }
+}
+
+/// What to do when the draft-mode lookup finds releases for a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DuplicateCleanup {
+    /// The release to use: the lowest id, the same rule
+    /// [`GitHubReleaseClient::converge_on_one_release`] uses.
+    keep: u64,
+    /// Duplicate drafts with no assets, safe to delete.
+    delete: Vec<u64>,
+}
+
+/// Decides how the draft-mode lookup resolves the releases pointing at
+/// `tag`. `None` means there is none yet.
+///
+/// One release is used as-is. With duplicates, the lowest id is kept and
+/// every other release must be an empty draft, which is deleted: those are
+/// leftovers of a create-race and losing them loses nothing. A duplicate
+/// that holds assets, or is already published, is not deleted and is an
+/// error instead, because picking one would drop someone's uploads.
+///
+/// The kept release must itself still be a draft. Uploading clobbers
+/// same-named assets, so reusing a published release would replace live
+/// downloads before `verify` ever ran; a published release is immutable, and
+/// the fix is a new tag, not a re-upload.
+fn plan_duplicate_cleanup(releases: &[ReleaseRef], tag: &str) -> Result<Option<DuplicateCleanup>> {
+    let Some(kept) = releases.iter().min_by_key(|release| release.id) else {
+        return Ok(None);
+    };
+    let keep = kept.id;
+    if !kept.draft {
+        anyhow::bail!(
+            "release {keep} for tag {tag} is already published; a release is immutable once \
+             published, so `--draft` will not upload into it. Cut a new tag instead."
+        );
+    }
+    let (delete, blocking): (Vec<&ReleaseRef>, Vec<&ReleaseRef>) = releases
+        .iter()
+        .filter(|release| release.id != keep)
+        .partition(|release| release.draft && release.assets == 0);
+    if !blocking.is_empty() {
+        let describe: Vec<String> = blocking
+            .iter()
+            .map(|release| {
+                format!(
+                    "{} ({}, {} asset(s))",
+                    release.id,
+                    if release.draft { "draft" } else { "published" },
+                    release.assets
+                )
+            })
+            .collect();
+        anyhow::bail!(
+            "{} releases point at tag {tag}; keeping {keep}, but these duplicates hold assets or \
+             are published and will not be deleted automatically: {}. Delete the wrong ones \
+             by hand, then re-run.",
+            releases.len(),
+            describe.join(", ")
+        );
+    }
+    Ok(Some(DuplicateCleanup {
+        keep,
+        delete: delete.iter().map(|release| release.id).collect(),
+    }))
+}
+
+/// The state of a release `verify` checked and `publish` must still find:
+/// its id and every asset's `sha256:` digest, by asset name. Printed by
+/// `paws release manifest` and passed back to `paws release publish` so the
+/// release that goes public is the one that was verified.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseManifest {
+    pub release_id: u64,
+    pub assets: std::collections::BTreeMap<String, String>,
+}
+
+/// Builds a [`ReleaseManifest`] from a release's asset listing. Every asset
+/// must carry GitHub's `digest` (`"sha256:<hex>"`); one without it is an
+/// error rather than an entry that would compare equal to anything.
+fn manifest_from_assets(release_id: u64, assets: &[serde_json::Value]) -> Result<ReleaseManifest> {
+    let mut map = std::collections::BTreeMap::new();
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .context("release asset without a name")?;
+        let digest = asset
+            .get("digest")
+            .and_then(serde_json::Value::as_str)
+            .filter(|digest| digest.starts_with("sha256:"))
+            .with_context(|| {
+                format!("release asset {name} on release {release_id} has no sha256 digest")
+            })?;
+        map.insert(name.to_string(), digest.to_string());
+    }
+    Ok(ReleaseManifest {
+        release_id,
+        assets: map,
+    })
+}
+
+/// Compares the release about to be published with the one `verify`
+/// checked. Any difference — another release, an asset added, removed or
+/// replaced — is an error listing what changed.
+fn check_manifest(expected: &ReleaseManifest, actual: &ReleaseManifest) -> Result<()> {
+    let problems = manifest_differences(expected, actual);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the release changed since it was verified, refusing to publish it: {}",
+        problems.join("; ")
+    )
+}
+
+/// Every way `actual` differs from `expected`, one line each.
+fn manifest_differences(expected: &ReleaseManifest, actual: &ReleaseManifest) -> Vec<String> {
+    let mut problems = Vec::new();
+    if expected.release_id != actual.release_id {
+        problems.push(format!(
+            "release id is {}, expected {}",
+            actual.release_id, expected.release_id
+        ));
+    }
+    for (name, digest) in &expected.assets {
+        match actual.assets.get(name) {
+            None => problems.push(format!("{name} is gone")),
+            Some(now) if now != digest => {
+                problems.push(format!("{name} changed from {digest} to {now}"));
+            }
+            Some(_) => {}
+        }
+    }
+    for name in actual.assets.keys() {
+        if !expected.assets.contains_key(name) {
+            problems.push(format!("{name} was added"));
+        }
+    }
+    problems
+}
+
+/// Checks the release re-read after the publish `PATCH`: it must be the
+/// release that was published (`id`), no longer a draft, and — when
+/// `expected` is given — carry exactly the verified asset digests. Any
+/// difference is an error, so a publish that went wrong is a red job.
+fn check_published_release(
+    id: u64,
+    release: &serde_json::Value,
+    expected: Option<(&ReleaseManifest, &ReleaseManifest)>,
+) -> Result<()> {
+    let mut problems = Vec::new();
+    match release.get("id").and_then(serde_json::Value::as_u64) {
+        Some(now) if now == id => {}
+        now => problems.push(format!("release id is {now:?}, expected {id}")),
+    }
+    if release.get("draft").and_then(serde_json::Value::as_bool) != Some(false) {
+        problems.push("it is still a draft".to_string());
+    }
+    if let Some((expected, actual)) = expected {
+        problems.extend(manifest_differences(expected, actual));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "release {id} was published, but re-reading it does not match: {}",
+        problems.join("; ")
+    )
+}
+
+/// Releases and assets are listed 100 per page, the most GitHub allows.
+const PER_PAGE: usize = 100;
+/// Upper bound on pages followed, so a misbehaving API can't loop forever.
+const MAX_PAGES: usize = 100;
+
+/// `url` with the paging query for `page` (1-based) appended.
+fn page_url(url: &str, page: usize) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}per_page={PER_PAGE}&page={page}")
+}
+
+/// A page shorter than [`PER_PAGE`] is the last one.
+const fn is_last_page(page_len: usize) -> bool {
+    page_len < PER_PAGE
+}
+
+/// Outcome of [`GitHubReleaseClient::publish_draft_release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The draft with this id was published.
+    Published(u64),
+    /// The release with this id was already published; nothing changed.
+    AlreadyPublished(u64),
 }
 
 /// Whether a `POST /releases`' `422 Unprocessable Entity` body is GitHub's
@@ -560,7 +822,71 @@ impl GitHubReleaseClient {
     /// just created). Rather than treat that 422 as fatal, re-fetch by tag —
     /// the losing leg still gets a valid release id to upload its asset to.
     pub async fn get_or_create_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
-        if let Some(id) = self.fetch_release_by_tag(tag).await? {
+        self.get_or_create_release_as(tag, prerelease, false).await
+    }
+
+    /// Same as [`get_or_create_release`](Self::get_or_create_release), but a
+    /// release it creates is a **draft**, so assets can be added to it before
+    /// it is published — the only order GitHub's immutable releases allow.
+    /// Publish it afterwards with
+    /// [`publish_draft_release`](Self::publish_draft_release).
+    ///
+    /// The lookup lists releases instead of using `GET /releases/tags/{tag}`,
+    /// which never returns drafts: the second matrix leg would otherwise miss
+    /// the first leg's draft and create another. An existing draft for the
+    /// tag is reused, lowest id first — the same rule
+    /// `converge_on_one_release` uses. A tag whose release is already
+    /// published is an error rather than a reuse (see
+    /// [`plan_duplicate_cleanup`]): uploading would replace live assets.
+    pub async fn get_or_create_draft_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
+        self.get_or_create_release_as(tag, prerelease, true).await
+    }
+
+    /// The existing release a create should reuse: by tag for published
+    /// releases, by listing when drafts have to be visible too.
+    ///
+    /// In draft mode, duplicates left by an earlier create-race are resolved
+    /// by [`plan_duplicate_cleanup`]: the lowest id is kept and empty
+    /// duplicate drafts are deleted, so a re-run can recover instead of
+    /// failing on the same duplicates every time.
+    async fn find_existing_release(&self, tag: &str, include_drafts: bool) -> Result<Option<u64>> {
+        if !include_drafts {
+            return self.fetch_release_by_tag(tag).await;
+        }
+        let releases = self.release_refs_for_tag(tag).await?;
+        let Some(plan) = plan_duplicate_cleanup(&releases, tag)? else {
+            return Ok(None);
+        };
+        for duplicate in plan.delete {
+            // The listing said it was empty; check again right before
+            // deleting, so an upload that landed in between is never lost.
+            let assets = self.list_assets(duplicate).await?;
+            if !assets.is_empty() {
+                anyhow::bail!(
+                    "duplicate draft release {duplicate} for tag {tag} now holds {} asset(s); \
+                     not deleting it. Keep one of {} and {duplicate}, then re-run.",
+                    assets.len(),
+                    plan.keep
+                );
+            }
+            self.delete_release(duplicate).await.with_context(|| {
+                format!("failed to remove empty duplicate draft {duplicate} for tag {tag}")
+            })?;
+            println!(
+                "release: removed empty duplicate draft release {duplicate} for {tag}; using {}",
+                plan.keep
+            );
+        }
+        Ok(Some(plan.keep))
+    }
+
+    async fn get_or_create_release_as(
+        &self,
+        tag: &str,
+        prerelease: bool,
+        draft: bool,
+    ) -> Result<u64> {
+        if let Some(id) = self.find_existing_release(tag, draft).await? {
             return Ok(id);
         }
 
@@ -568,6 +894,7 @@ impl GitHubReleaseClient {
         let body = serde_json::json!({
             "tag_name": tag,
             "name": tag,
+            "draft": draft,
             "prerelease": prerelease,
             "generate_release_notes": true,
         });
@@ -581,12 +908,15 @@ impl GitHubReleaseClient {
         if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             let text = response.text().await.unwrap_or_default();
             if is_tag_already_exists_error(&text) {
-                return self.fetch_release_by_tag(tag).await?.with_context(|| {
-                    format!(
-                        "release for tag {tag} reported as already existing, but a \
+                return self
+                    .find_existing_release(tag, draft)
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "release for tag {tag} reported as already existing, but a \
                          follow-up fetch found nothing"
-                    )
-                });
+                        )
+                    });
             }
             anyhow::bail!(
                 "failed to create release for tag {tag}: 422 Unprocessable Entity: {text}"
@@ -659,22 +989,59 @@ impl GitHubReleaseClient {
         Ok(created)
     }
 
-    /// Every release id pointing at `tag`. More than one means a create-race.
+    /// Every release id pointing at `tag`, drafts included (given push
+    /// access). More than one means a create-race.
     async fn release_ids_for_tag(&self, tag: &str) -> Result<Vec<u64>> {
-        let url = format!("{}/releases?per_page=100", self.api_base());
-        let response = self
-            .auth_headers(self.client.get(&url))
-            .send()
-            .await
-            .context("failed to list releases")?;
-        if !response.status().is_success() {
-            anyhow::bail!("unexpected status listing releases: {}", response.status());
+        Ok(self
+            .release_refs_for_tag(tag)
+            .await?
+            .into_iter()
+            .map(|release| release.id)
+            .collect())
+    }
+
+    /// Every release pointing at `tag`, across every page of the listing:
+    /// a repo with more than 100 releases would otherwise hide the tag's
+    /// release (or its duplicate) on a later page.
+    async fn release_refs_for_tag(&self, tag: &str) -> Result<Vec<ReleaseRef>> {
+        let url = format!("{}/releases", self.api_base());
+        let releases = self.get_all_pages(&url, "releases").await?;
+        Ok(release_refs_matching_tag(
+            &serde_json::Value::Array(releases),
+            tag,
+        ))
+    }
+
+    /// Every asset on `release_id`, across every page.
+    async fn list_assets(&self, release_id: u64) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/releases/{release_id}/assets", self.api_base());
+        self.get_all_pages(&url, "release assets").await
+    }
+
+    /// GETs `url` page by page ([`PER_PAGE`] items each) and concatenates
+    /// the JSON arrays, stopping at the first short page.
+    async fn get_all_pages(&self, url: &str, what: &str) -> Result<Vec<serde_json::Value>> {
+        let mut items = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let response = self
+                .auth_headers(self.client.get(page_url(url, page)))
+                .send()
+                .await
+                .with_context(|| format!("failed to list {what}"))?;
+            if !response.status().is_success() {
+                anyhow::bail!("unexpected status listing {what}: {}", response.status());
+            }
+            let batch: Vec<serde_json::Value> = response
+                .json()
+                .await
+                .with_context(|| format!("failed to parse {what} listing"))?;
+            let last = is_last_page(batch.len());
+            items.extend(batch);
+            if last {
+                return Ok(items);
+            }
         }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .context("failed to parse release list")?;
-        Ok(releases_matching_tag(&body, tag))
+        anyhow::bail!("listing {what} did not end within {MAX_PAGES} pages")
     }
 
     async fn delete_release(&self, release_id: u64) -> Result<()> {
@@ -723,6 +1090,117 @@ impl GitHubReleaseClient {
              release would split the assets across two entries, leaving the published release \
              missing this platform."
         )
+    }
+
+    /// [`verify_asset_published`](Self::verify_asset_published) for the
+    /// draft flow: the release is not published yet, so it cannot be found
+    /// by tag. Instead, exactly one release (draft or not) must point at
+    /// `tag` — a second one means a create-race split the assets — and
+    /// `asset_name` must be on it.
+    pub async fn verify_asset_staged(&self, tag: &str, asset_name: &str) -> Result<()> {
+        let ids = self.release_ids_for_tag(tag).await?;
+        let release = match ids.as_slice() {
+            [] => {
+                anyhow::bail!("no release (draft or published) found for tag {tag} after uploading")
+            }
+            [only] => *only,
+            many => anyhow::bail!(
+                "{asset_name} was uploaded, but {} releases point at tag {tag} ({many:?}). A \
+                 duplicate release splits the assets, leaving the one that gets published \
+                 missing this platform.",
+                many.len()
+            ),
+        };
+        if self
+            .find_existing_asset_id(release, asset_name)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!("{asset_name} was uploaded, but it is not on release {release} for tag {tag}")
+    }
+
+    /// Publishes the draft release for `tag` (`PATCH /releases/{id}` with
+    /// `draft: false`). Only `draft` is sent, so the `prerelease` flag the
+    /// draft was created with is kept. A tag whose release is already
+    /// published is a no-op success; a tag with no release, or with more
+    /// than one, is an error.
+    ///
+    /// With `expected` (from [`release_manifest`](Self::release_manifest),
+    /// taken when the draft was verified), the release's id and every
+    /// asset's digest are re-read immediately before the PATCH and must
+    /// match it exactly; otherwise nothing is published.
+    ///
+    /// After the PATCH the release is re-read and must be published, under
+    /// the same id, with (given `expected`) the same asset digests; anything
+    /// else is an error.
+    pub async fn publish_draft_release(
+        &self,
+        tag: &str,
+        expected: Option<&ReleaseManifest>,
+    ) -> Result<PublishOutcome> {
+        let releases = self.release_refs_for_tag(tag).await?;
+        let target = select_release_to_publish(&releases, tag)?;
+        let (PublishTarget::Draft(id) | PublishTarget::AlreadyPublished(id)) = target;
+        if let Some(expected) = expected {
+            let actual = manifest_from_assets(id, &self.list_assets(id).await?)?;
+            check_manifest(expected, &actual)?;
+        }
+        if let PublishTarget::AlreadyPublished(id) = target {
+            return Ok(PublishOutcome::AlreadyPublished(id));
+        }
+
+        let url = format!("{}/releases/{id}", self.api_base());
+        let response = self
+            .auth_headers(self.client.patch(&url))
+            .json(&serde_json::json!({ "draft": false }))
+            .send()
+            .await
+            .context("failed to publish release")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("failed to publish release {id} for tag {tag}: {status}: {text}");
+        }
+        self.confirm_published(id, expected).await?;
+        Ok(PublishOutcome::Published(id))
+    }
+
+    /// Re-reads release `id` after publishing it; see
+    /// [`check_published_release`].
+    async fn confirm_published(&self, id: u64, expected: Option<&ReleaseManifest>) -> Result<()> {
+        let url = format!("{}/releases/{id}", self.api_base());
+        let response = self
+            .auth_headers(self.client.get(&url))
+            .send()
+            .await
+            .context("failed to re-read the published release")?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "unexpected status re-reading published release {id}: {}",
+                response.status()
+            );
+        }
+        let release: serde_json::Value = response
+            .json()
+            .await
+            .context("failed to parse the published release")?;
+        let actual = match expected {
+            Some(_) => Some(manifest_from_assets(id, &self.list_assets(id).await?)?),
+            None => None,
+        };
+        check_published_release(id, &release, expected.zip(actual.as_ref()))
+    }
+
+    /// The id and asset digests of the tag's only release (draft or not), for
+    /// `verify` to record and `publish` to check against. No release, or
+    /// more than one, is an error, the same as for publishing.
+    pub async fn release_manifest(&self, tag: &str) -> Result<ReleaseManifest> {
+        let releases = self.release_refs_for_tag(tag).await?;
+        let (PublishTarget::Draft(id) | PublishTarget::AlreadyPublished(id)) =
+            select_release_to_publish(&releases, tag)?;
+        manifest_from_assets(id, &self.list_assets(id).await?)
     }
 
     /// Uploads `file_path` as a release asset, replacing any existing asset
@@ -809,16 +1287,9 @@ impl GitHubReleaseClient {
         file_name: &str,
     ) -> Result<Option<u64>> {
         let published_name = github_asset_name(file_name);
-        let list_url = format!("{}/releases/{release_id}/assets", self.api_base());
-        let response = self
-            .auth_headers(self.client.get(&list_url))
-            .send()
-            .await
-            .context("failed to list release assets")?;
-        if !response.status().is_success() {
+        let Ok(assets) = self.list_assets(release_id).await else {
             return Ok(None);
-        }
-        let assets: Vec<serde_json::Value> = response.json().await.unwrap_or_default();
+        };
         Ok(assets
             .iter()
             .find(|a| {
@@ -1308,10 +1779,59 @@ mod tests {
             "rustup target add must precede cargo build, got {args:?}"
         );
 
+        // Never a compiler cache in a release build (see NO_RUSTC_WRAPPER).
+        let wrapper = args
+            .iter()
+            .position(|a| a == "--name=RUSTC_WRAPPER")
+            .expect("release builds pin RUSTC_WRAPPER");
+        assert_eq!(args[wrapper + 1], "--value=");
+        assert!(wrapper < build);
+
         // The export chain still terminates the pipeline.
         assert_eq!(args[args.len() - 4], "file");
         assert_eq!(args[args.len() - 2], "export");
         assert_eq!(args[args.len() - 1], "--path=/host/out/paws");
+    }
+
+    /// A host with sccache configured (as a `main` push in CI would be) still
+    /// gets an uncached release build: nothing about sccache reaches the
+    /// pipeline, and the wrapper is pinned off.
+    #[test]
+    // edition 2024 made `set_var` unsafe. Only names no other test in this
+    // crate reads are set, so concurrent tests are unaffected.
+    #[allow(unsafe_code)]
+    fn a_release_build_ignores_sccache_in_the_host_environment() {
+        unsafe {
+            std::env::set_var("SCCACHE_BUCKET", "sccache");
+            std::env::set_var("SCCACHE_AWS_ACCESS_KEY_ID", "AKIDEXAMPLE");
+            std::env::set_var("SCCACHE_AWS_SECRET_ACCESS_KEY", "s3cr3t-value");
+        }
+        let request = BuildRequest {
+            builder_dir: "builders/linux-gnu",
+            source_dir: ".",
+            triple: "x86_64-unknown-linux-gnu",
+            package: "paws-cli",
+            binary_name: "paws",
+            builder_version: "v1",
+        };
+        let args = cross_build_pipeline_args("img", &request, "bin", "/host/out");
+        unsafe {
+            std::env::remove_var("SCCACHE_BUCKET");
+            std::env::remove_var("SCCACHE_AWS_ACCESS_KEY_ID");
+            std::env::remove_var("SCCACHE_AWS_SECRET_ACCESS_KEY");
+        }
+        assert!(
+            !args.iter().any(|a| a.contains("sccache")
+                || a.contains("SCCACHE_")
+                || a.contains("AWS_")
+                || a == "with-secret-variable"),
+            "{args:?}"
+        );
+        let wrapper = args
+            .iter()
+            .position(|a| a == "--name=RUSTC_WRAPPER")
+            .unwrap();
+        assert_eq!(args[wrapper + 1], "--value=");
     }
 
     #[tokio::test]
@@ -1405,6 +1925,13 @@ mod tests {
     }
 
     // --- release create-race (v0.0.1-prerelease.40) --------------------------
+
+    fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
+        release_refs_matching_tag(body, tag)
+            .into_iter()
+            .map(|release| release.id)
+            .collect()
+    }
 
     /// The rule every racing leg has to compute identically without talking to
     /// the others: lowest id wins.
@@ -1608,5 +2135,614 @@ mod tests {
         assert!(requests[3].contains("\"parents\":[\"parent-commit-sha\"]"));
         assert!(requests[4].starts_with("PATCH /repos/octo/repo/git/refs/heads/gh-pages"));
         assert!(requests[4].contains("\"sha\":\"new-commit-sha\""));
+    }
+
+    // --- draft releases (immutable-release support) ---------------------------
+
+    fn client_for(addr: std::net::SocketAddr) -> GitHubReleaseClient {
+        GitHubReleaseClient::new("octo".to_string(), "repo".to_string(), "t".to_string())
+            .with_base_url_for_tests(format!("http://{addr}"))
+    }
+
+    /// Drafts only show up in the listing, so the listing parse has to keep
+    /// them and carry the flag; a release with no `draft` field is published.
+    #[test]
+    fn release_listing_keeps_drafts_and_their_flag() {
+        let body = serde_json::json!([
+            {"id": 12, "tag_name": "v1.0.0", "draft": true},
+            {"id": 11, "tag_name": "v1.0.0", "draft": false},
+            {"id": 10, "tag_name": "v1.0.0"},
+            {"id": 9, "tag_name": "v0.9.0", "draft": true},
+        ]);
+        assert_eq!(
+            release_refs_matching_tag(&body, "v1.0.0"),
+            vec![
+                ReleaseRef {
+                    id: 12,
+                    draft: true,
+                    assets: 0,
+                },
+                ReleaseRef {
+                    id: 11,
+                    draft: false,
+                    assets: 0,
+                },
+                ReleaseRef {
+                    id: 10,
+                    draft: false,
+                    assets: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_draft_is_selected_for_publishing() {
+        let releases = [ReleaseRef {
+            id: 5,
+            draft: true,
+            assets: 0,
+        }];
+        assert_eq!(
+            select_release_to_publish(&releases, "v1.0.0").unwrap(),
+            PublishTarget::Draft(5)
+        );
+    }
+
+    #[test]
+    fn an_already_published_release_is_a_no_op() {
+        let releases = [ReleaseRef {
+            id: 5,
+            draft: false,
+            assets: 0,
+        }];
+        assert_eq!(
+            select_release_to_publish(&releases, "v1.0.0").unwrap(),
+            PublishTarget::AlreadyPublished(5)
+        );
+    }
+
+    #[test]
+    fn publishing_a_tag_with_no_release_is_an_error_naming_the_tag() {
+        let error = select_release_to_publish(&[], "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("v1.0.0"), "{error}");
+        assert!(
+            error.contains("--draft"),
+            "should say how to stage one: {error}"
+        );
+    }
+
+    #[test]
+    fn publishing_refuses_to_pick_between_duplicate_releases() {
+        let releases = [
+            ReleaseRef {
+                id: 5,
+                draft: true,
+                assets: 0,
+            },
+            ReleaseRef {
+                id: 6,
+                draft: true,
+                assets: 0,
+            },
+        ];
+        let error = select_release_to_publish(&releases, "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[5, 6]"), "{error}");
+    }
+
+    /// The race the draft flow has to survive: leg two must find leg one's
+    /// draft through the listing (the by-tag endpoint can't see it) and
+    /// reuse it instead of creating another.
+    #[tokio::test]
+    async fn draft_create_reuses_an_existing_draft_found_by_listing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": true},
+                {"id": 30, "tag_name": "v0.9.0"},
+            ])],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap();
+        assert_eq!(id, 31);
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1, "no create once a draft exists");
+        assert!(requests[0].starts_with("GET /repos/octo/repo/releases?per_page=100"));
+    }
+
+    #[tokio::test]
+    async fn draft_create_posts_a_draft_when_none_exists() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                // GET /releases -> nothing for this tag yet
+                serde_json::json!([]),
+                // POST /releases -> created
+                serde_json::json!({"id": 40}),
+                // converge: GET /releases -> just ours (three attempts)
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+                serde_json::json!([{"id": 40, "tag_name": "v1.0.0-rc.1", "draft": true}]),
+            ],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0-rc.1", true)
+            .await
+            .unwrap();
+        assert_eq!(id, 40);
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("POST /repos/octo/repo/releases"));
+        assert!(requests[1].contains("\"draft\":true"), "{}", requests[1]);
+        assert!(
+            requests[1].contains("\"prerelease\":true"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_asset_staged_finds_the_asset_on_the_draft() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 9, "name": "paws-x86_64-unknown-linux-musl.zip"}]),
+            ],
+        ));
+
+        client_for(addr)
+            .verify_asset_staged("v1.0.0", "paws-x86_64-unknown-linux-musl.zip")
+            .await
+            .expect("the asset is on the tag's only (draft) release");
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("GET /repos/octo/repo/releases/31/assets"));
+    }
+
+    #[tokio::test]
+    async fn verify_asset_staged_fails_on_a_split_draft() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": true},
+                {"id": 32, "tag_name": "v1.0.0", "draft": true},
+            ])],
+        ));
+
+        let error = client_for(addr)
+            .verify_asset_staged("v1.0.0", "paws-x86_64-unknown-linux-musl.zip")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[31, 32]"), "{error}");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_patches_only_the_draft_flag() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([
+                    {"id": 31, "tag_name": "v1.0.0-rc.1", "draft": true, "prerelease": true}
+                ]),
+                serde_json::json!({"id": 31, "draft": false, "prerelease": true}),
+                // re-read after the PATCH
+                serde_json::json!({"id": 31, "draft": false, "prerelease": true}),
+            ],
+        ));
+
+        let outcome = client_for(addr)
+            .publish_draft_release("v1.0.0-rc.1", None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::Published(31));
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("PATCH /repos/octo/repo/releases/31 "));
+        assert!(requests[1].contains("{\"draft\":false}"), "{}", requests[1]);
+        assert!(
+            !requests[1].contains("prerelease"),
+            "prerelease must be left as the draft had it: {}",
+            requests[1]
+        );
+        assert!(requests[2].starts_with("GET /repos/octo/repo/releases/31 "));
+    }
+
+    #[tokio::test]
+    async fn publish_of_an_already_published_release_sends_no_patch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": false}])],
+        ));
+
+        let outcome = client_for(addr)
+            .publish_draft_release("v1.0.0", None)
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::AlreadyPublished(31));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    // --- pagination -----------------------------------------------------------
+
+    #[test]
+    fn page_urls_append_the_paging_query() {
+        assert_eq!(page_url("x/releases", 1), "x/releases?per_page=100&page=1");
+        assert_eq!(page_url("x/a?b=c", 3), "x/a?b=c&per_page=100&page=3");
+    }
+
+    #[test]
+    fn only_a_short_page_ends_the_listing() {
+        assert!(is_last_page(0));
+        assert!(is_last_page(PER_PAGE - 1));
+        assert!(!is_last_page(PER_PAGE));
+    }
+
+    /// The tag's release sits on page two: a full first page must not end
+    /// the listing, or the draft lookup would miss it and create another.
+    #[tokio::test]
+    async fn the_release_listing_follows_full_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let full_page: Vec<serde_json::Value> = (0..PER_PAGE)
+            .map(|i| serde_json::json!({"id": 1000 + i, "tag_name": format!("v0.{i}.0")}))
+            .collect();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::Value::Array(full_page),
+                serde_json::json!([{"id": 7, "tag_name": "v1.0.0", "draft": true}]),
+            ],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap();
+        assert_eq!(id, 7);
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /repos/octo/repo/releases?per_page=100&page=1 "));
+        assert!(requests[1].starts_with("GET /repos/octo/repo/releases?per_page=100&page=2 "));
+    }
+
+    // --- duplicate drafts -----------------------------------------------------
+
+    fn release(id: u64, draft: bool, assets: usize) -> ReleaseRef {
+        ReleaseRef { id, draft, assets }
+    }
+
+    #[test]
+    fn no_release_needs_no_cleanup() {
+        assert_eq!(plan_duplicate_cleanup(&[], "v1.0.0").unwrap(), None);
+    }
+
+    #[test]
+    fn a_single_release_is_kept_without_deleting_anything() {
+        assert_eq!(
+            plan_duplicate_cleanup(&[release(5, true, 3)], "v1.0.0").unwrap(),
+            Some(DuplicateCleanup {
+                keep: 5,
+                delete: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn empty_duplicate_drafts_are_deleted_and_the_lowest_id_kept() {
+        let releases = [
+            release(9, true, 0),
+            release(5, true, 4),
+            release(7, true, 0),
+        ];
+        assert_eq!(
+            plan_duplicate_cleanup(&releases, "v1.0.0").unwrap(),
+            Some(DuplicateCleanup {
+                keep: 5,
+                delete: vec![9, 7]
+            })
+        );
+    }
+
+    #[test]
+    fn a_duplicate_holding_assets_is_an_error_listing_it() {
+        let releases = [
+            release(5, true, 0),
+            release(6, true, 2),
+            release(7, true, 0),
+        ];
+        let error = plan_duplicate_cleanup(&releases, "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("6 (draft, 2 asset(s))"), "{error}");
+        assert!(
+            !error.contains("7 ("),
+            "an empty draft is not a blocker: {error}"
+        );
+        assert!(error.contains("keeping 5"), "{error}");
+    }
+
+    /// `--draft` must never reuse a published release: uploading clobbers
+    /// its live assets before `verify` runs.
+    #[test]
+    fn draft_mode_refuses_a_published_release_for_the_tag() {
+        for releases in [
+            vec![release(5, false, 3)],
+            vec![release(5, false, 3), release(6, true, 0)],
+        ] {
+            let error = plan_duplicate_cleanup(&releases, "v1.0.0")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("release 5 for tag v1.0.0 is already published"),
+                "{error}"
+            );
+            assert!(error.contains("immutable once published"), "{error}");
+            assert!(error.contains("new tag"), "{error}");
+        }
+    }
+
+    /// Fixture: the listing shows the tag already published. The draft
+    /// lookup errors after that one GET — no create, no delete, so nothing
+    /// can be uploaded into the live release.
+    #[tokio::test]
+    async fn draft_create_stops_at_a_published_release() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![serde_json::json!([
+                {"id": 31, "tag_name": "v1.0.0", "draft": false, "assets": [{"id": 1}]},
+            ])],
+        ));
+
+        let error = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("release 31 for tag v1.0.0 is already published"),
+            "{error}"
+        );
+        assert_eq!(server.await.unwrap().len(), 1, "nothing after the listing");
+    }
+
+    #[test]
+    fn a_published_duplicate_is_never_deleted() {
+        let releases = [release(5, true, 0), release(6, false, 0)];
+        let error = plan_duplicate_cleanup(&releases, "v1.0.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("6 (published, 0 asset(s))"), "{error}");
+    }
+
+    /// A re-run after a create-race: the empty duplicate is deleted (after
+    /// re-checking it is still empty) and the lowest id is used.
+    #[tokio::test]
+    async fn draft_lookup_deletes_an_empty_duplicate_draft() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([
+                    {"id": 32, "tag_name": "v1.0.0", "draft": true, "assets": []},
+                    {"id": 31, "tag_name": "v1.0.0", "draft": true, "assets": [{"id": 1}]},
+                ]),
+                // GET /releases/32/assets -> still empty
+                serde_json::json!([]),
+                // DELETE /releases/32
+                serde_json::json!({}),
+            ],
+        ));
+
+        let id = client_for(addr)
+            .get_or_create_draft_release("v1.0.0", false)
+            .await
+            .unwrap();
+        assert_eq!(id, 31);
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("GET /repos/octo/repo/releases/32/assets"));
+        assert!(requests[2].starts_with("DELETE /repos/octo/repo/releases/32 "));
+    }
+
+    // --- verified-manifest check ----------------------------------------------
+
+    fn manifest(release_id: u64, assets: &[(&str, &str)]) -> ReleaseManifest {
+        ReleaseManifest {
+            release_id,
+            assets: assets
+                .iter()
+                .map(|(name, digest)| ((*name).to_string(), (*digest).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn manifest_is_built_from_asset_digests() {
+        let assets = [
+            serde_json::json!({"id": 1, "name": "b.zip", "digest": "sha256:bb"}),
+            serde_json::json!({"id": 2, "name": "a.zip", "digest": "sha256:aa"}),
+        ];
+        assert_eq!(
+            manifest_from_assets(4, &assets).unwrap(),
+            manifest(4, &[("a.zip", "sha256:aa"), ("b.zip", "sha256:bb")])
+        );
+    }
+
+    #[test]
+    fn an_asset_without_a_digest_fails_the_manifest() {
+        let assets = [serde_json::json!({"id": 1, "name": "a.zip", "digest": null})];
+        let error = manifest_from_assets(4, &assets).unwrap_err().to_string();
+        assert!(error.contains("a.zip"), "{error}");
+    }
+
+    #[test]
+    fn an_unchanged_release_passes_the_check() {
+        let verified = manifest(4, &[("a.zip", "sha256:aa")]);
+        check_manifest(&verified, &verified.clone()).unwrap();
+    }
+
+    #[test]
+    fn every_kind_of_change_fails_the_check_and_is_named() {
+        let verified = manifest(4, &[("a.zip", "sha256:aa"), ("b.zip", "sha256:bb")]);
+        let now = manifest(5, &[("a.zip", "sha256:a2"), ("c.zip", "sha256:cc")]);
+        let error = check_manifest(&verified, &now).unwrap_err().to_string();
+        assert!(error.contains("release id is 5, expected 4"), "{error}");
+        assert!(
+            error.contains("a.zip changed from sha256:aa to sha256:a2"),
+            "{error}"
+        );
+        assert!(error.contains("b.zip is gone"), "{error}");
+        assert!(error.contains("c.zip was added"), "{error}");
+    }
+
+    /// The asset was swapped after `verify`: publish must stop before the PATCH.
+    #[tokio::test]
+    async fn publish_refuses_a_release_that_changed_since_verify() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:swapped"}]),
+            ],
+        ));
+
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let error = client_for(addr)
+            .publish_draft_release("v1.0.0", Some(&verified))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a.zip changed"), "{error}");
+        assert_eq!(server.await.unwrap().len(), 2, "no PATCH was sent");
+    }
+
+    #[tokio::test]
+    async fn publish_proceeds_when_the_release_matches_the_verified_manifest() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
+                serde_json::json!({"id": 31, "draft": false}),
+                // re-read after the PATCH: published, same digests
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
+            ],
+        ));
+
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let outcome = client_for(addr)
+            .publish_draft_release("v1.0.0", Some(&verified))
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishOutcome::Published(31));
+        let requests = server.await.unwrap();
+        assert!(requests[2].starts_with("PATCH /repos/octo/repo/releases/31 "));
+        assert!(requests[3].starts_with("GET /repos/octo/repo/releases/31 "));
+        assert!(requests[4].starts_with("GET /repos/octo/repo/releases/31/assets"));
+    }
+
+    // --- post-publish re-read -------------------------------------------------
+
+    #[test]
+    fn a_published_release_with_the_verified_digests_passes_the_re_read() {
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        check_published_release(
+            31,
+            &serde_json::json!({"id": 31, "draft": false}),
+            Some((&verified, &verified.clone())),
+        )
+        .unwrap();
+        check_published_release(31, &serde_json::json!({"id": 31, "draft": false}), None).unwrap();
+    }
+
+    #[test]
+    fn every_post_publish_mismatch_is_named() {
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let now = manifest(31, &[("a.zip", "sha256:a2")]);
+        let error = check_published_release(
+            31,
+            &serde_json::json!({"id": 32, "draft": true}),
+            Some((&verified, &now)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("release id is Some(32), expected 31"),
+            "{error}"
+        );
+        assert!(error.contains("still a draft"), "{error}");
+        assert!(
+            error.contains("a.zip changed from sha256:aa to sha256:a2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_re_read_without_a_draft_flag_is_not_taken_as_published() {
+        let error = check_published_release(31, &serde_json::json!({"id": 31}), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still a draft"), "{error}");
+    }
+
+    /// The PATCH reported success, but the re-read shows a swapped asset:
+    /// the publish step must fail loudly instead of reporting success.
+    #[tokio::test]
+    async fn publish_fails_when_the_re_read_release_differs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([{"id": 2, "name": "a.zip", "digest": "sha256:aa"}]),
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!({"id": 31, "draft": false}),
+                serde_json::json!([{"id": 3, "name": "a.zip", "digest": "sha256:swapped"}]),
+            ],
+        ));
+
+        let verified = manifest(31, &[("a.zip", "sha256:aa")]);
+        let error = client_for(addr)
+            .publish_draft_release("v1.0.0", Some(&verified))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("release 31 was published"), "{error}");
+        assert!(error.contains("a.zip changed"), "{error}");
+        assert_eq!(server.await.unwrap().len(), 5);
     }
 }

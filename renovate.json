@@ -67,6 +67,23 @@
       "automerge": false
     },
     {
+      "description": "Every FROM in ./builders/* is pinned by digest beside its tag (security review S-10): those images build paws's own release binaries, so a floating tag meant whatever was pushed to it that day went into a release. pinDigests keeps the pins and opens digest-bump PRs when the tag moves, which is also what re-runs each Dockerfile's `apt-get upgrade` layer past the registry build cache.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchFileNames": [
+        "builders/**"
+      ],
+      "pinDigests": true
+    },
+    {
+      "description": "Keep builders/helm on Helm 3 (see the helm customManager below): Helm 4 is a separate release line with its own breaking changes, so moving to it is a deliberate choice, not a bump.",
+      "matchDepNames": [
+        "helm/helm"
+      ],
+      "allowedVersions": "/^v3\\./"
+    },
+    {
       "description": "eclipse-temurin (builders/java's JDK 21 + JDK 25 pair, shared by paws-java/paws-kotlin) needs a deliberate look before bumping either FROM line, not an automatic merge -- confirmed for real that Gradle <=8.10 can't even launch on a JDK-25 host JVM at all, and that a real project's `java.toolchain.languageVersion` requirement needs the specific JDK installed, not just \"newer\" (see builders/java/Dockerfile's header comment).",
       "matchDepNames": [
         "eclipse-temurin"
@@ -161,6 +178,20 @@
       ],
       "datasourceTemplate": "docker",
       "depNameTemplate": "erlang"
+    },
+    {
+      "customType": "regex",
+      "description": "builders/helm installs a pinned Helm release tarball from get.helm.sh, checked against per-arch sha256 ARGs pinned in the Dockerfile (security review S-10 replaced the get-helm-3 script fetched from helm's main branch). The version lives in the Dockerfile's HELM_VERSION ARG and in compose.yml's default for the same build arg, so both are tracked together. The HELM_SHA256_* ARGs are not bumped automatically: a bump PR must update them by hand from the release notes, or the build fails closed. Held to major 3 by the helm/helm packageRule above.",
+      "managerFilePatterns": [
+        "/^builders/helm/Dockerfile$/",
+        "/^compose\\.yml$/"
+      ],
+      "matchStrings": [
+        "ARG HELM_VERSION=(?<currentValue>v[0-9.]+)",
+        "HELM_VERSION: \\$\\{HELM_VERSION:-(?<currentValue>v[0-9.]+)\\}"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "helm/helm"
     }
   ]
 }
