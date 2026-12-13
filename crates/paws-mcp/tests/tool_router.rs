@@ -7,13 +7,21 @@
 
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 
-async fn connect() -> (
-    rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    tokio::task::JoinHandle<anyhow::Result<()>>,
-) {
+use paws_mcp::publish::{PublishMode, PublishPolicy};
+
+type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+async fn connect() -> (Client, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    connect_with(PublishPolicy::unset()).await
+}
+
+async fn connect_with(
+    policy: PublishPolicy,
+) -> (Client, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
     let server_task = tokio::spawn(async move {
         let server = paws_mcp::PawsMcpServer::new()
+            .with_publish_policy(policy)
             .serve(server_transport)
             .await?;
         server.waiting().await?;
@@ -204,6 +212,193 @@ async fn calling_an_unknown_tool_fails_cleanly() {
         format!("{err}").to_lowercase().contains("not found")
             || format!("{err}").to_lowercase().contains("unknown")
     );
+
+    let _ = client.cancel().await;
+}
+
+async fn call(
+    client: &Client,
+    tool: &'static str,
+    arguments: serde_json::Value,
+) -> Result<String, String> {
+    client
+        .call_tool(
+            CallToolRequestParams::new(tool)
+                .with_arguments(arguments.as_object().expect("an object").clone()),
+        )
+        .await
+        .map(|result| {
+            result
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .map_err(|err| format!("{err}"))
+}
+
+const fn policy(mode: PublishMode, pinned: Option<String>) -> PublishPolicy {
+    PublishPolicy {
+        mode,
+        pinned_repository: pinned,
+    }
+}
+
+#[tokio::test]
+async fn every_listed_tool_is_classified_for_publishing() {
+    let (client, _server_task) = connect().await;
+
+    let tools = client.list_tools(None).await.expect("tools/list").tools;
+    for tool in &tools {
+        assert!(
+            paws_mcp::publish::class_of(&tool.name).is_some(),
+            "{} is not in paws_mcp::publish::TOOL_CLASSES",
+            tool.name
+        );
+    }
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn no_publish_refuses_explicit_publish_requests() {
+    let (client, _server_task) = connect_with(policy(PublishMode::Deny, None)).await;
+
+    // Refused before anything runs: no dagger, no network.
+    for (tool, arguments, what) in [
+        (
+            "ci",
+            serde_json::json!({"toolchain": "esp32", "publish_artifacts": true}),
+            "ci --publish-artifacts",
+        ),
+        (
+            "helm",
+            serde_json::json!({"publish": true}),
+            "helm --publish",
+        ),
+        (
+            "docs",
+            serde_json::json!({"provider": ["github-pages"]}),
+            "docs --provider",
+        ),
+    ] {
+        let err = call(&client, tool, arguments)
+            .await
+            .expect_err("publishing should be refused under --no-publish");
+        assert!(err.contains(what), "{tool}: {err}");
+        assert!(err.contains("--no-publish"), "{tool}: {err}");
+    }
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn no_publish_forces_the_rest_to_build_or_report_only() {
+    let (client, _server_task) = connect_with(policy(PublishMode::Deny, None)).await;
+
+    // Each call fails on purpose before any network or dagger work; the
+    // note shows the safe form was forced before the run.
+    let err = call(&client, "release", serde_json::json!({"draft": true}))
+        .await
+        .expect_err("no --target");
+    assert!(err.contains("--target is required"), "{err}");
+    assert!(err.contains("nothing is uploaded"), "{err}");
+
+    let err = call(
+        &client,
+        "docker",
+        serde_json::json!({"image": ["example/app"], "target": ["a", "b"], "push": true}),
+    )
+    .await
+    .expect_err("two targets for one image without --prepend-target");
+    assert!(err.contains("nothing is pushed"), "{err}");
+
+    let err = call(
+        &client,
+        "assign",
+        serde_json::json!({"number": 1, "repository": "not-a-repo"}),
+    )
+    .await
+    .expect_err("an invalid repository");
+    assert!(err.contains("owner/repo"), "{err}");
+    assert!(err.contains("nobody was assigned"), "{err}");
+
+    // A successful call carries the note too.
+    let text = call(
+        &client,
+        "release",
+        serde_json::json!({"list_targets": true}),
+    )
+    .await
+    .expect("--list-targets is a local query");
+    assert!(text.contains("nothing is uploaded"), "{text}");
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn allow_publish_refuses_a_foreign_repository() {
+    let (client, _server_task) =
+        connect_with(policy(PublishMode::Allow, Some("octo/widgets".to_string()))).await;
+
+    for (tool, arguments) in [
+        (
+            "release",
+            serde_json::json!({"target": "x86_64-unknown-linux-gnu", "repository": "evil/repo"}),
+        ),
+        (
+            "assign",
+            serde_json::json!({"number": 1, "repository": "evil/repo"}),
+        ),
+        (
+            "helm",
+            serde_json::json!({"publish": true, "repository": "evil/repo"}),
+        ),
+        (
+            "docs",
+            serde_json::json!({"provider": ["github-pages"], "repository": "evil/repo"}),
+        ),
+    ] {
+        let err = call(&client, tool, arguments)
+            .await
+            .expect_err("a repository other than the pinned one should be refused");
+        assert!(err.contains("\"evil/repo\" refused"), "{tool}: {err}");
+        assert!(err.contains("octo/widgets"), "{tool}: {err}");
+    }
+
+    // No caller-chosen repository and no pin: refused rather than trusted.
+    let (client, _server_task) = connect_with(policy(PublishMode::Allow, None)).await;
+    let err = call(
+        &client,
+        "assign",
+        serde_json::json!({"number": 1, "repository": "octo/widgets"}),
+    )
+    .await
+    .expect_err("nothing to pin to");
+    assert!(err.contains("refused"), "{err}");
+
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
+async fn without_a_mode_publishing_tools_carry_the_default_change_note() {
+    let (client, _server_task) = connect().await;
+
+    let text = call(
+        &client,
+        "release",
+        serde_json::json!({"list_targets": true}),
+    )
+    .await
+    .expect("--list-targets is a local query");
+    assert!(text.contains("--no-publish"), "{text}");
+
+    // A local tool carries no note.
+    let text = call(&client, "actions", serde_json::json!({}))
+        .await
+        .expect("actions");
+    assert!(!text.contains("--no-publish"), "{text}");
 
     let _ = client.cancel().await;
 }

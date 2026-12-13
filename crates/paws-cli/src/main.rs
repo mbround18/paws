@@ -9,8 +9,8 @@ async fn main() -> anyhow::Result<()> {
     // — `paws-mcp` depends on `paws-cli-core` for its tool handlers, so
     // routing this call from within that lib would be a build-graph cycle.
     // Everything else goes through the normal dispatch.
-    if let Commands::Mcp(McpCommand::Serve(_)) = &cli.command {
-        return paws_mcp::serve().await;
+    if let Commands::Mcp(McpCommand::Serve(args)) = &cli.command {
+        return paws_mcp::serve(args).await;
     }
 
     paws_cli_core::execute(cli.command).await

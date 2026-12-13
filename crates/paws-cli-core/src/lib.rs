@@ -1284,6 +1284,7 @@ async fn run_docker_pipeline(
         build_args: build_arg_flags,
         version_prefix: _,
         no_prefix: _,
+        never_push,
     } = args.clone();
 
     // Which of `--image`/`--target`'s pairings this call builds.
@@ -1296,7 +1297,7 @@ async fn run_docker_pipeline(
     let event_name = std::env::var("GITHUB_EVENT_NAME").unwrap_or_default();
     let workspace = std::env::current_dir()?;
 
-    let facts = resolve_docker_facts(
+    let mut facts = resolve_docker_facts(
         &DockerFactsInput {
             image: image.clone(),
             version,
@@ -1323,6 +1324,11 @@ async fn run_docker_pipeline(
             pr_labels: labels.clone(),
         },
     );
+
+    if never_push && facts.push {
+        println!("docker: pushing is disabled for this run; building only");
+        facts.push = false;
+    }
 
     // --build-arg wins over a compose service's own value for the same key, so a
     // workflow can override what the file declares.
@@ -3026,12 +3032,16 @@ pub fn render_llms_txt() -> String {
 /// into checking its attestation with `verify`.
 const PAWS_UP_PINNING_NOTE: &str = "**Pinning (release pipelines).** `@main` and `version: latest` both float: the \
      action code follows `main`, and the binary follows the newest release, \
-     prereleases included. Pinning the action to a commit SHA does *not* pin the \
-     binary — `version` still defaults to `latest`. In any job that holds publish \
-     credentials, pin both: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
-     and `with: version: <tag>`. Add `verify: \"true\"` to check the archive's \
-     build-provenance attestation (`gh attestation verify`) before it is unzipped; \
-     releases without an attestation fail the step.\n\n";
+     prereleases included. Pinning the action to a tag or commit SHA does *not* pin \
+     the binary — `version` still defaults to `latest` (the action warns about this). \
+     In any job that holds publish credentials, pin the action and set \
+     `version: action-ref`: `uses: mbround18/paws/actions/paws-up@<commit-sha> # <tag>` \
+     with `with: version: action-ref` installs the release tagged at that commit (or \
+     the `@vX.Y.Z` tag), and fails for a branch ref or an untagged commit. An explicit \
+     `version: <tag>` works too. A future major release will make `action-ref` the \
+     default. Add `verify: \"true\"` to check the archive's build-provenance \
+     attestation (`gh attestation verify`) before it is unzipped; releases without an \
+     attestation fail the step.\n\n";
 
 /// Pure comparison behind `run_llms_generate`'s publish loop-guard —
 /// extracted so it's unit-testable without a real GitHub API call. `None`
