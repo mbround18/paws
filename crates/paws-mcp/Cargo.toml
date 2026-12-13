@@ -13,12 +13,15 @@ workspace = true
 
 [dependencies]
 paws-cli-core = { path = "../paws-cli-core" }
+paws-environment = { path = "../paws-environment" }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-tokio.workspace = true
+# `sync` for the lock that serializes `capture_output`'s process-wide fd
+# redirection across concurrent tool calls.
+tokio = { workspace = true, features = ["sync"] }
 gag.workspace = true
 
 [dev-dependencies]
@@ -27,9 +30,3 @@ gag.workspace = true
 # features, purely for driving the server over an in-process transport in
 # tests — production code never needs an MCP client.
 rmcp = { version = "3.12", features = ["client"] }
-# tokio::sync::Mutex (not in the workspace `tokio` dependency's feature
-# list) to serialize the two `capture_output` tests that redirect the
-# process-wide stdout/stderr fds — an async-aware mutex is safe to hold
-# across an `.await`, unlike `std::sync::Mutex` (which clippy's
-# `await_holding_lock` correctly rejects here).
-tokio = { version = "1", features = ["sync"] }
