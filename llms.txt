@@ -66,6 +66,7 @@ Run your own commands in a container, the same way locally and in CI: an image (
 - `--step` — A shell script to run with `sh -c`, repeatable. Steps run in order and stop at the first failure; a command after `--` runs last
 - `--export` — Copy a directory out of the container after the last command: `CONTAINER_PATH=HOST_PATH`. A relative container path is relative to --workdir; a relative host path to the current directory. The destination is created or replaced
 - `--silent` — Suppress dagger's live progress; print output once the run finishes
+- `--no-sccache` — Run without sccache even when `SCCACHE_BUCKET` and the `SCCACHE_AWS_*` keys are set — only valid with `--toolchain rust`. With both set (and no flag), every step runs cargo through sccache against that S3-compatible bucket, as `paws ci` does
 
 ## paws docker
 
