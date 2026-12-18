@@ -256,6 +256,7 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
         step,
         export,
         silent,
+        no_sccache,
         command,
     } = args;
 
@@ -309,14 +310,20 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
         commands.push(command);
     }
 
+    let mut setup = options.setup;
+    let mut env = options.env;
+    let secret_env_as =
+        enable_run_sccache(toolchain, no_sccache, &mut setup, &mut env, &mut commands)?;
+
     let spec = paws_run::RunSpec {
         context_dir: source_dir.to_string_lossy().into_owned(),
         workdir: container_workdir,
         image,
         apt_packages: options.apt_packages,
-        setup: options.setup,
-        env: options.env,
+        setup,
+        env,
         secret_env: options.secret_env,
+        secret_env_as,
         caches: options.caches,
         excludes: options.excludes,
         commands,
@@ -337,6 +344,52 @@ async fn run_run_pipeline(args: RunArgs) -> anyhow::Result<()> {
     run_dagger_core(&args, silent).await?;
     println!("run: succeeded");
     Ok(())
+}
+
+/// `paws run --toolchain rust`'s sccache (nothing for other toolchains), the
+/// same runtime switch as
+/// `paws ci --toolchain rust`: the host environment turns it on and
+/// `--no-sccache` vetoes. When on, the pinned binary is installed first,
+/// its settings join `env`, every step is wrapped so `RUSTC_WRAPPER` is set
+/// inside the container only when the install left a binary, and the
+/// credentials come back as `(container name, host name)` secret pairs.
+fn enable_run_sccache(
+    toolchain: Option<Toolchain>,
+    no_sccache: bool,
+    setup: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+    commands: &mut Vec<Vec<String>>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    if toolchain != Some(Toolchain::Rust) {
+        if no_sccache {
+            anyhow::bail!("--no-sccache is only valid with --toolchain rust");
+        }
+        return Ok(Vec::new());
+    }
+    Ok(match paws_rust::Sccache::from_env(no_sccache) {
+        Ok(sccache) => {
+            println!("run: sccache on (S3 bucket from SCCACHE_BUCKET)");
+            setup.insert(0, paws_rust::Sccache::install_script());
+            env.extend(sccache.env);
+            *commands = wrap_run_steps_for_sccache(std::mem::take(commands));
+            sccache.secrets
+        }
+        Err(disabled) => {
+            println!("run: sccache {disabled}");
+            Vec::new()
+        }
+    })
+}
+
+/// Wraps every `paws run` step so it compiles through sccache when the
+/// binary is installed; the last step also prints `sccache --show-stats`.
+fn wrap_run_steps_for_sccache(commands: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let last = commands.len().saturating_sub(1);
+    commands
+        .into_iter()
+        .enumerate()
+        .map(|(i, command)| paws_rust::Sccache::wrap_step(command, i == last))
+        .collect()
 }
 
 /// Resolve `--source` against the current directory, failing with a clear
@@ -3308,6 +3361,47 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn run_steps_all_go_through_sccache_and_only_the_last_prints_stats() {
+        let wrapped = wrap_run_steps_for_sccache(vec![
+            paws_run::shell_step("make lint"),
+            vec!["make".into(), "test".into()],
+        ]);
+        assert_eq!(wrapped.len(), 2);
+        for step in &wrapped {
+            assert!(step[2].contains("export RUSTC_WRAPPER=sccache"), "{step:?}");
+        }
+        assert!(!wrapped[0][2].contains("--show-stats"));
+        assert!(wrapped[1][2].contains("sccache --show-stats"));
+        assert_eq!(wrapped[0][4..], ["sh", "-c", "make lint"]);
+        assert_eq!(wrapped[1][4..], ["make", "test"]);
+    }
+
+    #[test]
+    fn no_sccache_on_run_needs_the_rust_toolchain() {
+        let cli = Cli::try_parse_from([
+            "paws",
+            "run",
+            "--image",
+            "alpine:3",
+            "--no-sccache",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        let err = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run_run_pipeline(args))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--no-sccache is only valid with --toolchain rust")
+        );
     }
 
     #[test]

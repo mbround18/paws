@@ -539,6 +539,13 @@ pub struct RunArgs {
     #[arg(long)]
     #[serde(default)]
     pub silent: bool,
+    /// Run without sccache even when `SCCACHE_BUCKET` and the
+    /// `SCCACHE_AWS_*` keys are set — only valid with `--toolchain rust`.
+    /// With both set (and no flag), every step runs cargo through sccache
+    /// against that S3-compatible bucket, as `paws ci` does.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_sccache: bool,
     /// A command to run after every --step, given after `--`.
     #[arg(last = true)]
     #[serde(default)]

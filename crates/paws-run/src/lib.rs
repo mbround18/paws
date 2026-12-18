@@ -40,6 +40,9 @@ pub struct RunSpec {
     pub env: Vec<(String, String)>,
     /// Host credentials passed through by name as Dagger secrets.
     pub secret_env: Vec<String>,
+    /// Host credentials passed as Dagger secrets under another name in the
+    /// container, as `(container name, host name)` pairs.
+    pub secret_env_as: Vec<(String, String)>,
     pub caches: Vec<CacheMount>,
     /// Extra patterns left out of the context, beyond `.gitignore`.
     pub excludes: Vec<String>,
@@ -80,9 +83,11 @@ pub fn dagger_pipeline_args(spec: &RunSpec) -> Result<Vec<String>> {
         bail!("nothing to run: pass --step \"<shell>\" and/or a command after --");
     }
     let options = spec.container_options();
-    let mut pipeline = options
-        .open(&spec.context_dir, &Base::Image(&spec.image))?
-        .workdir(&spec.workdir);
+    let mut pipeline = options.open(&spec.context_dir, &Base::Image(&spec.image))?;
+    for (name, host_env) in &spec.secret_env_as {
+        pipeline = pipeline.secret_env_as(name, host_env);
+    }
+    pipeline = pipeline.workdir(&spec.workdir);
     for command in &spec.commands {
         pipeline = pipeline.exec(command);
     }
@@ -107,6 +112,7 @@ mod tests {
             setup: vec![],
             env: vec![],
             secret_env: vec![],
+            secret_env_as: vec![],
             caches: vec![],
             excludes: vec![],
             commands: vec![vec!["cargo".into(), "test".into()]],
@@ -181,6 +187,22 @@ mod tests {
         let second = position("--args=pnpm,test");
         assert!(cache < env && env < workdir && workdir < first && first < second);
         assert_eq!(args.last().unwrap(), "stdout");
+    }
+
+    #[test]
+    fn renamed_secrets_reach_the_container_by_host_name_only_before_the_commands() {
+        let mut spec = spec();
+        spec.secret_env_as = vec![(
+            "AWS_ACCESS_KEY_ID".into(),
+            "SCCACHE_AWS_ACCESS_KEY_ID".into(),
+        )];
+        let args = dagger_pipeline_args(&spec).unwrap();
+        let position = |needle: &str| args.iter().position(|a| a == needle).unwrap();
+
+        let secret = position("with-secret-variable");
+        assert_eq!(args[secret + 1], "--name=AWS_ACCESS_KEY_ID");
+        assert_eq!(args[secret + 2], "--secret=env:SCCACHE_AWS_ACCESS_KEY_ID");
+        assert!(secret < position("--args=cargo,test"));
     }
 
     #[test]
