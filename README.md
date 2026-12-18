@@ -174,8 +174,8 @@ project):
 
 ### Rust compiler cache (sccache)
 
-`paws ci --toolchain rust` can run cargo through [sccache](https://github.com/mozilla/sccache)
-backed by any S3-compatible bucket, so a fresh runner reuses compiled crates instead of
+`paws ci --toolchain rust` and `paws run --toolchain rust` can run cargo through
+[sccache](https://github.com/mozilla/sccache) backed by any S3-compatible bucket, so a fresh runner reuses compiled crates instead of
 rebuilding them. It is off unless the environment has `SCCACHE_BUCKET` **and**
 `SCCACHE_AWS_ACCESS_KEY_ID`/`SCCACHE_AWS_SECRET_ACCESS_KEY`; without them (a fork's pull request,
 say) the build is the ordinary uncached one. The generic `AWS_*` variables are never read, so

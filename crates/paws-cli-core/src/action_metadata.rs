@@ -155,7 +155,13 @@ mod tests {
         let input_names: Vec<&str> = paws_up.inputs.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             input_names,
-            vec!["git-ref", "github-token", "install-dagger", "verify", "version"]
+            vec![
+                "git-ref",
+                "github-token",
+                "install-dagger",
+                "verify",
+                "version"
+            ]
         );
 
         let git_ref = paws_up.inputs.iter().find(|i| i.name == "git-ref").unwrap();

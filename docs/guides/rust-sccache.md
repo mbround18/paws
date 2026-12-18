@@ -6,9 +6,16 @@ S3-compatible bucket (AWS S3, MinIO, Cloudflare R2, ...). A fresh CI runner then
 downloads the crates an earlier run already compiled instead of building them
 again.
 
+`paws run --toolchain rust` does the same for your own commands: with the
+variables below set, it installs sccache into the image, wraps every `--step`
+and the command after `--` (`RUSTC_WRAPPER` and `CARGO_INCREMENTAL=0` are set
+inside the container only, and only when the binary is there), and prints the
+stats after the last one. It prints `run: sccache on` or why it is off, and
+takes `--no-sccache` too. With `--image` and no `--toolchain rust` it stays off.
+
 ## Turning it on
 
-Set these in the environment `paws ci` runs in:
+Set these in the environment `paws ci` (or `paws run --toolchain rust`) runs in:
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
