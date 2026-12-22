@@ -5,7 +5,8 @@ PARALLEL ?= 4
 # `make gc` (and `make build`, which runs it first) prunes stale build output.
 # GC_DAYS: age after which unused target/ output goes. GC_DOCKER_KEEP: cap on
 # the Docker build cache (least recently used layers go first).
-# scripts/gc-incremental.sh also reads GC_INCREMENTAL_KEEP / GC_INCREMENTAL_MAX_MB.
+# scripts/gc-incremental.sh also reads GC_INCREMENTAL_KEEP / GC_INCREMENTAL_MAX_MB;
+# scripts/gc-build-dirs.sh reads GC_BUILD_KEEP (newest builds kept per unit, 3).
 GC_DAYS        ?= 14
 GC_DOCKER_KEEP ?= 40GB
 
