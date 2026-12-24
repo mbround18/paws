@@ -263,13 +263,15 @@ package` with `--package` — against every chart it finds, via `builders/helm/D
 
 ## CI
 
-`.github/workflows/ci.yaml` has two jobs:
+The main jobs in `.github/workflows/ci.yaml`:
 
 - **`test`** — `cargo build`/`cargo test --workspace`/`cargo clippy`/the SC-004 container-
   engine-call-site lint (`scripts/check-dagger-callsites.sh`, which also enforces
   [ADR-0001](adr/0001-route-container-execution-through-dagger.md)'s `docker`/`cross` rule).
   `cargo test --workspace` also runs `paws-docker`'s real-Docker-daemon e2e suite and
   `paws-provision`'s concurrency-timing test (SC-005) — no separate CI steps needed for either.
+- **`build-paws`** — builds the debug `paws` binary once and uploads it; every job below that
+  runs `paws` downloads that instead of compiling its own.
 - **`ci-e2e`** — installs the real `dagger` CLI and runs `paws ci --toolchain rust`,
   `--toolchain node`, and `--toolchain python` end-to-end against `examples/rust-fixture`/
   `examples/node-fixture`/`examples/python-fixture` (FR-008), kept as its own job since it depends
@@ -292,6 +294,13 @@ package` with `--package` — against every chart it finds, via `builders/helm/D
   release.yaml's dispatch alike; every change reaches main via a PR where these already ran on
   the identical SHA (merges are fast-forwards), so nothing lands unverified.
 
+Rust build caches are saved only by pushes to `main`; pull requests read them. `rust-cache` keys on
+the root `Cargo.lock` itself, so `shared-key` stays a plain name.
+
+`.github/workflows/builders.yaml` builds a real project with each image `ci.yaml` never touches
+(`esp32`, `tauri-linux`, `tauri-android`, `flatpak`), every Monday and on pull requests that change
+one of them. Run a leg locally with `scripts/check-builders.sh <name>`.
+
 `main` is protected by a ruleset requiring the `build, test, lint` check before merge (no force
 push, no deletion). The repo owner can always bypass it (break-glass); Renovate's GitHub App can
 bypass it specifically when merging its own PRs, so its automerge (see `renovate.json`) is never
@@ -301,9 +310,10 @@ Renovate waits for required checks regardless of branch protection.
 ## Releases
 
 `.github/workflows/release.yaml` triggers on any `v*` tag push (or manual dispatch). It first
-calls `ci.yaml` as a reusable workflow — a release build is gated by the same fmt/clippy/test/
-build check as every other push, dogfooding `paws ci` on `paws` itself — then runs two jobs in
-parallel: `bootstrap` (builds a native `paws` binary once, uploaded as a build artifact) and
+looks for a passing `ci.yaml` run on `main` for the exact commit being released
+(`scripts/main-ci-passed.sh`, which also looks past the `[skip ci]` commit that only refreshes
+`llms.txt`). If there is none, it calls `ci.yaml` as a reusable workflow, so every release is gated
+by the same checks as every other push. It then runs two jobs in parallel: `bootstrap` (builds a native `paws` binary once, uploaded as a build artifact) and
 `build-builders`, a **matrix over each builder name** (one runner per builder, not all 7 on a
 single runner — building them concurrently on one machine exhausted its disk) that builds
 `builders/<name>/Dockerfile` and pushes it to both GHCR (`GHCR_TOKEN`) and Docker Hub
@@ -315,7 +325,7 @@ locally instead of pushing on the runner's Compose version). It then re-verifies
 actually landed (`docker buildx imagetools inspect`) as a belt-and-suspenders check given how
 quietly both of those failed — instead of surfacing later as a confusing "image not found" in
 `paws release`. Only once both jobs succeed
-(`needs: [ci, bootstrap, build-builders]`) does the per-target matrix start: each leg downloads
+(`needs: [bootstrap, build-builders]`) does the per-target matrix start: each leg downloads
 the bootstrapped binary and runs `paws release`, which _pulls_ the matching prebuilt image
 (`prebuilt_image_candidate`/`remote_image_exists` in `crates/paws-release`/`crates/paws-dagger`)
 rather than building any Dockerfile itself — deliberately pull-only, no local-build fallback, so a

@@ -43,13 +43,11 @@
 //! - it refuses `CARGO_INCREMENTAL=1` outright, hence `CARGO_INCREMENTAL=0`
 //!   alongside the wrapper. Both are set together and only when sccache is
 //!   actually there, so a build whose install failed keeps cargo's own
-//!   incremental defaults, exactly as with sccache off (and as
-//!   `scripts/sccache-env.sh` does on the runner).
+//!   incremental defaults, exactly as with sccache off.
 
 use std::fmt::Write as _;
 
-/// The `mozilla/sccache` release installed in the container. The CI script
-/// (`scripts/sccache-env.sh`) pins the same one; a test keeps them in step.
+/// The `mozilla/sccache` release installed in the container.
 pub const SCCACHE_VERSION: &str = "v0.21.0";
 
 /// `(uname -m, release target, SHA-256)` for each architecture a Dagger
@@ -475,17 +473,6 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).trim(),
                 "wrapper= incr="
             );
-        }
-    }
-
-    /// paws's own CI installs sccache through `scripts/sccache-env.sh`; it
-    /// must pin the same release and checksums as the container does.
-    #[test]
-    fn the_ci_script_pins_the_same_release() {
-        let script = include_str!("../../../scripts/sccache-env.sh");
-        assert!(script.contains(&format!("SCCACHE_VERSION={SCCACHE_VERSION}")));
-        for (_, target, sha) in SCCACHE_ASSETS {
-            assert!(script.contains(target) && script.contains(sha), "{target}");
         }
     }
 }
