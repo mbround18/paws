@@ -3,6 +3,10 @@
 # `make ci-e2e` when Docker and the dagger CLI are available. Install with
 # `make hooks`. Set PAWS_PREPUSH_E2E=0 to skip the dagger legs (about 3 min)
 # for a quick push; CI still runs them.
+#
+# Everything is also written to .git/paws-pre-push.log, and the last line
+# printed is the verdict, naming the failed step: a rejected push often shows
+# only the tail of this output, or none of it.
 set -euo pipefail
 
 # Nothing to check when every ref pushed is a deletion.
@@ -13,19 +17,34 @@ done
 [[ $only_deletes -eq 1 ]] && exit 0
 
 cd "$(git rev-parse --show-toplevel)"
+log="$(git rev-parse --path-format=absolute --git-path paws-pre-push.log)"
+echo "pre-push: $(date -Is) $(git rev-parse HEAD)" >"$log"
+
+say() { echo "pre-push: $*" | tee -a "$log" >&2; }
+
+step() {
+    say "$*"
+    local status=0
+    "$@" 2>&1 | tee -a "$log" >&2 || status=$?
+    if [[ $status -ne 0 ]]; then
+        # make's own "*** [target] Error" line names the command that failed.
+        grep -E '^make.*\*\*\*' "$log" | tail -1 >&2 || true
+        say "FAILED: '$*' exited $status; full log: $log"
+        exit 1
+    fi
+}
 
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    echo "pre-push: note: uncommitted changes are in the tree being checked, not in the push" >&2
+    say "note: uncommitted changes are in the tree being checked, not in the push"
 fi
 
-echo "pre-push: make ci" >&2
-make ci
+step make ci
 
 if [[ "${PAWS_PREPUSH_E2E:-1}" == 0 ]]; then
-    echo "pre-push: skipping ci-e2e (PAWS_PREPUSH_E2E=0); CI will run it" >&2
+    say "skipping ci-e2e (PAWS_PREPUSH_E2E=0); CI will run it"
 elif ! command -v dagger >/dev/null || ! docker info >/dev/null 2>&1; then
-    echo "pre-push: skipping ci-e2e (needs Docker running and the dagger CLI); CI will run it" >&2
+    say "skipping ci-e2e (needs Docker running and the dagger CLI); CI will run it"
 else
-    echo "pre-push: make ci-e2e" >&2
-    make ci-e2e
+    step make ci-e2e
 fi
+say "passed"

@@ -167,6 +167,9 @@ test` pipeline, run against the plain Node base image through Dagger — verifie
   Python + espflash) through Dagger — see the fixture's own README for why it isn't expected to
   compile against a real ESP-IDF toolchain in this repo's own dev/CI sandbox specifically (no ESP
   toolchain installed there), only once run through `builders/esp32`, which has one.
+- `flatpak-fixture/` — a one-file Rust program and its Flatpak manifest; the target for
+  `paws ci --toolchain flatpak`. Uses the freedesktop runtime, SDK and rust-stable extension that
+  `builders/flatpak` installs. Run by `scripts/check-builders.sh flatpak`.
 - `ruby-fixture/` — a minimal Bundler project (`Gemfile` + committed `Gemfile.lock`, a `Rakefile`
   wiring `Rake::TestTask`, a `Calculator` module, and a Minitest suite); the target for
   `paws ci --toolchain ruby`. Exercises `crates/paws-ruby`'s Gemfile detection, its Rake-over-RSpec

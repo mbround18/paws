@@ -24,9 +24,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Dogfooding: `paws ci` (fmt/clippy/build/test) gates the release the same
-  # way it gates every other push — a release build never skips its own CI.
+  # A release never skips CI, but it doesn't repeat it either: when main's own
+  # run already passed on this exact commit, that result stands and `ci` below
+  # is skipped. No such run (a tag off main, CI still going, an API error)
+  # means the release runs CI itself.
+  main-ci:
+    name: look for main's passing CI run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      passed: ${{ steps.check.outputs.passed }}
+    steps:
+      # Full history: the llms.txt refresh commit is judged by its parent.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/main-ci-passed.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
   ci:
+    needs: main-ci
+    if: needs.main-ci.outputs.passed != 'true'
     uses: ./.github/workflows/ci.yaml
     # ci.yaml's `llms` job declares contents: write. It never runs here (it is
     # gated to push events on main), but GitHub validates a called workflow's
@@ -41,7 +66,10 @@ jobs:
   # the compile itself.
   bootstrap:
     name: bootstrap paws binary
-    needs: ci
+    needs: [main-ci, ci]
+    # GitHub skips every job downstream of a skipped one unless it has its own
+    # `if`, so from here on each job says exactly which results it needs.
+    if: ${{ !cancelled() && (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.main-ci.outputs.passed == 'true')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +79,10 @@ jobs:
 
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # A tag's own entry can't be read by any other ref; only save from main.
+        with:
+          shared-key: paws-bootstrap
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Bootstrap host paws binary
         run: cargo build --release -p paws-cli
@@ -81,7 +113,8 @@ jobs:
   # is about paws's Rust code, not this workflow's build step).
   build-builders:
     name: build & push ${{ matrix.builder }}
-    needs: ci
+    needs: [main-ci, ci]
+    if: ${{ !cancelled() && (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.main-ci.outputs.passed == 'true')) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -154,7 +187,8 @@ jobs:
 
   release:
     name: build & publish (${{ matrix.target }})
-    needs: [ci, bootstrap, build-builders]
+    needs: [bootstrap, build-builders]
+    if: ${{ !cancelled() && needs.bootstrap.result == 'success' && needs.build-builders.result == 'success' }}
     runs-on: ubuntu-latest
     # Creates the draft release (or reuses another leg's) and uploads this
     # target's asset into it.
@@ -269,6 +303,7 @@ jobs:
       release-id: ${{ steps.snapshot.outputs.release-id }}
       assets: ${{ steps.snapshot.outputs.assets }}
     needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     # contents: write although this job only reads: GitHub shows draft
     # releases only to callers with push access. With contents: read the
@@ -347,6 +382,7 @@ jobs:
   publish:
     name: publish the release
     needs: verify
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
