@@ -20,11 +20,11 @@
 # redistributable downloads and the whole toolchain runs on Linux, which is
 # what makes this image possible at all.
 
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 ARG NODE_MAJOR=24
-ARG ANDROID_CMDLINE_TOOLS_VERSION=9862592
-ARG ANDROID_CMDLINE_TOOLS_SHA1=a787f0c35d3970f2ad634f7d91a2e7bc49e2c7f5
+ARG ANDROID_CMDLINE_TOOLS_VERSION=17093898
+ARG ANDROID_CMDLINE_TOOLS_SHA1=004febf4fc1c08a429c3a8bb9811ce5b48c69652
 ARG ANDROID_PLATFORM=android-34
 ARG ANDROID_BUILD_TOOLS_VERSION=34.0.0
 ARG ANDROID_NDK_VERSION=27.0.12077973
@@ -78,7 +78,23 @@ RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" && \
         "platform-tools" \
         "platforms;${ANDROID_PLATFORM}" \
         "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
-        "ndk;${ANDROID_NDK_VERSION}"
+        "ndk;${ANDROID_NDK_VERSION}" && \
+    # cmdline-tools 23+ no longer records every license with `--licenses`, only
+    # those of the packages it installs. Gradle reads these files before it
+    # downloads a missing SDK package, so keep the set earlier images shipped.
+    cd "${ANDROID_HOME}/licenses" && \
+    printf '\n%s' 601085b94cd77f0b54ff86406957099ebe79c4d6 > android-googletv-license && \
+    printf '\n%s' ceff83576aac4f7f37cb98fe189e9fb3c49d3b81 > android-googlexr-license && \
+    printf '\n%s' 859f317696f67ef3d7f30a50a5560e7834b43903 > android-sdk-arm-dbt-license && \
+    printf '\n%s' 84831b9409646a918e30573bab4c9c91346d8abd > android-sdk-preview-license && \
+    printf '\n%s' 33b6a2b64607f11b759f320ef9dff4ae5c47d97a > google-gdk-license && \
+    printf '\n%s' 3a7848b1d7366ca5cfa0be477627644ca73f47e3 > microxr-sysimage-license && \
+    printf '\n%s' e9acab5b5fbb560a72cfaecce8946896ff6aab9d > mips-android-sysimage-license && \
+    # The NDK bundles a setuptools with known CVEs for its own Python (used by
+    # its debugger scripts, never by a build). That Python has no TLS, so it
+    # can't upgrade the package; remove it.
+    "${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/python3/bin/python3" \
+        -m pip uninstall -y --root-user-action=ignore setuptools
 
 RUN rustup target add \
     aarch64-linux-android \

@@ -21,9 +21,9 @@
 # docs/ROADMAP.md's builder-image policy — plain `rust:1-bookworm` has none
 # of espup's Xtensa toolchain, libclang, or Python.
 
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
-ARG ESPUP_VERSION=0.15.1
+ARG ESPUP_VERSION=0.19.0
 
 # `docker-clean` (in every Debian/Ubuntu base image) deletes the .deb archives
 # after each apt run, which would leave the cache mount below permanently
@@ -42,7 +42,10 @@ ENV LIBCLANG_PATH=/usr/lib/llvm-14/lib
 
 RUN cargo install espup --version "${ESPUP_VERSION}" --locked && \
     espup install && \
-    cargo install espflash --locked
+    cargo install espflash --locked && \
+    # Only the installed binaries are needed: the crate sources left behind are
+    # ~400 MB, and their old lockfiles show up as CVEs in image scans.
+    rm -rf "${CARGO_HOME}/registry"
 
 WORKDIR /src
 

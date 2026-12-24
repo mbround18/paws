@@ -14,7 +14,7 @@
 # cross-compilation ecosystem (osxcross's own docs point at these community
 # mirrors) rather than inventing a new distribution channel.
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS osxcross-builder
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS osxcross-builder
 
 # Pin the osxcross commit for reproducibility; bump deliberately, not on trust.
 ARG OSXCROSS_COMMIT=27d21e4977c9751d01199c7a226a6faf494c3dd9
@@ -53,7 +53,7 @@ RUN --mount=type=cache,target=/root/.cache/sdk-downloads \
 
 RUN cd /opt/osxcross && UNATTENDED=1 ./build.sh
 
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 ARG MACOS_SDK_VERSION=14.0
 

@@ -11,7 +11,7 @@
 # `main` branch ran whatever was on main at build time (security review S-10). Built through Dagger, not `docker build`
 # directly — see builders/README.md.
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # Bumped by renovate.json's helm customManager, together with compose.yml's default.
 # The sha256 pins below must be updated alongside every HELM_VERSION bump --
