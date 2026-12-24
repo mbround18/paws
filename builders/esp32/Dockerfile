@@ -10,8 +10,9 @@
 # `clang` (esp-idf-sys's `bindgen` step needs it — `LIBCLANG_PATH` is set
 # here as a Dockerfile ENV, rather than the runtime auto-detection a local,
 # non-containerized dev setup needs, since a container can just install the
-# library at a known, fixed path), `python3`+pip (ESP-IDF's own
-# `embuild`-driven CMake/component build shells out to Python), and
+# library at a known, fixed path), `python3`+pip+venv (ESP-IDF's own
+# `embuild`-driven CMake/component build creates a Python virtualenv),
+# `ldproxy` (the linker every `*-espidf` target is configured with), and
 # `espflash` (`cargo install espflash` — used here for *packaging*
 # artifacts, e.g. `espflash save-image`, not `espflash flash`, which needs a
 # real USB-attached board no CI runner has).
@@ -36,13 +37,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libclang-dev clang python3 python3-pip curl ca-certificates git
+        libclang-dev clang python3 python3-pip python3-venv curl ca-certificates git
 
 ENV LIBCLANG_PATH=/usr/lib/llvm-14/lib
 
 RUN cargo install espup --version "${ESPUP_VERSION}" --locked && \
     espup install && \
-    cargo install espflash --locked && \
+    cargo install espflash ldproxy --locked && \
     # Only the installed binaries are needed: the crate sources left behind are
     # ~400 MB, and their old lockfiles show up as CVEs in image scans.
     rm -rf "${CARGO_HOME}/registry"
