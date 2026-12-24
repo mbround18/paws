@@ -610,7 +610,14 @@ async fn run_ci_pipeline(args: CiArgs) -> anyhow::Result<()> {
     paws_dagger::ensure_available().await?;
     match toolchain {
         Some(Toolchain::Node | Toolchain::Tauri) => {
-            ci_node_or_tauri(&source_dir, silent, toolchain, container_flags).await?;
+            ci_node_or_tauri(
+                &source_dir,
+                silent,
+                toolchain,
+                image.as_deref(),
+                container_flags,
+            )
+            .await?;
         }
         Some(Toolchain::TauriAndroid) => {
             ci_tauri_android(&source_dir, silent, container_flags).await?;
@@ -648,6 +655,7 @@ async fn ci_node_or_tauri(
     source_dir: &std::path::Path,
     silent: bool,
     toolchain: Option<Toolchain>,
+    image: Option<&str>,
     container_flags: ContainerFlags,
 ) -> anyhow::Result<()> {
     let dir = source_dir.to_path_buf();
@@ -693,7 +701,17 @@ async fn ci_node_or_tauri(
                 ""
             }
         );
-        let args = paws_node::dagger_pipeline_args(&project, &dir.to_string_lossy());
+        if project.package_manager == paws_node::PackageManager::Bun {
+            println!(
+                "ci: bun project, building in {}; the node toolchain version is not used",
+                project.package_manager.base_image()
+            );
+        }
+        let source = dir.to_string_lossy();
+        let args = image.map_or_else(
+            || paws_node::dagger_pipeline_args(&project, &source),
+            |image| paws_node::dagger_pipeline_args_with_image(&project, &source, image),
+        );
         run_dagger_core(&args, silent).await?;
         println!("ci: node build/test succeeded");
     }

@@ -307,8 +307,24 @@ pub fn detect_project(dir: &Path) -> Result<NodeProject> {
 /// doesn't attempt to support. Pure string construction — testable without
 /// a real `dagger`/container engine.
 pub fn dagger_pipeline_args(project: &NodeProject, source_dir: &str) -> Vec<String> {
+    dagger_pipeline_args_with_image(project, source_dir, project.package_manager.base_image())
+}
+
+/// Same pipeline against an explicit container image, so `paws ci` can pass
+/// the one the resolved Node version maps to — see
+/// `paws_core::Toolchain::image_for`. Bun projects ignore it: a `node` image
+/// has no `bun`, and a Node version says nothing about which Bun to use.
+pub fn dagger_pipeline_args_with_image(
+    project: &NodeProject,
+    source_dir: &str,
+    node_image: &str,
+) -> Vec<String> {
     let pm = project.package_manager;
-    let mut pipeline = Pipeline::from_image(pm.base_image())
+    let image = match pm {
+        PackageManager::Bun => pm.base_image(),
+        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => node_image,
+    };
+    let mut pipeline = Pipeline::from_image(image)
         .mount("/src", source_dir)
         .workdir("/src");
 
@@ -483,6 +499,19 @@ mod tests {
 
         let yarn_args = dagger_pipeline_args(&project_for(PackageManager::Yarn), "/host/src");
         assert!(yarn_args.contains(&"--args=yarn,install,--frozen-lockfile".to_string()));
+    }
+
+    #[test]
+    fn an_explicit_node_image_replaces_the_default_except_for_bun() {
+        for (pm, address) in [
+            (PackageManager::Npm, "--address=node:22"),
+            (PackageManager::Yarn, "--address=node:22"),
+            (PackageManager::Pnpm, "--address=node:22"),
+            (PackageManager::Bun, "--address=oven/bun:1-debian"),
+        ] {
+            let args = dagger_pipeline_args_with_image(&project_for(pm), "/host/src", "node:22");
+            assert_eq!(args[2], address);
+        }
     }
 
     #[test]

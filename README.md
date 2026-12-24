@@ -339,6 +339,10 @@ Precedence, highest first:
 3. `paws.toml`
 4. paws's built-in default
 
+For `node` the version picks the `node:<version>` image, and `nvm` aliases
+(`lts/*`, `lts/iron`) work too; with nothing pinned it is `node:lts-trixie`.
+Bun projects build in the Bun image whatever the Node version.
+
 A native version file deliberately outranks `paws.toml`: `rustup` and `nvm`
 already obey those files, so if `paws` disagreed, `paws ci` would build against
 a different compiler than `cargo build` in the same directory. Every run prints

@@ -96,8 +96,11 @@ pub const TOOLCHAINS: &[ToolchainInfo] = &[
             VersionSource::Bare(".node-version"),
             VersionSource::ToolVersions("nodejs"),
         ],
-        default_version: "22",
-        image_template: None,
+        // The moving LTS tag, so a repo that pins nothing follows Node's LTS.
+        default_version: "lts-trixie",
+        // No distro suffix: it is the only form published for every version
+        // (`node:20.11.0` exists, `node:20.11.0-trixie` does not).
+        image_template: Some("node:{version}"),
     },
     ToolchainInfo {
         toolchain: Toolchain::Rust,
@@ -365,6 +368,13 @@ impl Toolchain {
                 v if v.starts_with("nightly") || v.starts_with("beta") => "1".to_string(),
                 v => v.to_string(),
             },
+            // `nvm`'s aliases, all legitimate `.nvmrc` values. Docker Hub
+            // tags a named LTS line by its bare codename (`node:iron`).
+            Self::Node => match version {
+                "lts/*" => "lts".to_string(),
+                "node" | "stable" => "latest".to_string(),
+                v => v.strip_prefix("lts/").unwrap_or(v).to_lowercase(),
+            },
             _ => version.to_string(),
         }
     }
@@ -529,6 +539,26 @@ mod tests {
             Toolchain::Rust.image_for("1.90.0").unwrap(),
             "rust:1.90.0-bookworm"
         );
+    }
+
+    #[test]
+    fn node_versions_and_nvm_aliases_map_onto_tags_that_exist() {
+        for (version, image) in [
+            (Toolchain::Node.info().default_version, "node:lts-trixie"),
+            ("22", "node:22"),
+            ("20.11.0", "node:20.11.0"),
+            ("lts/*", "node:lts"),
+            ("lts/iron", "node:iron"),
+            ("lts/Iron", "node:iron"),
+            ("node", "node:latest"),
+            ("stable", "node:latest"),
+        ] {
+            assert_eq!(
+                Toolchain::Node.image_for(version).as_deref(),
+                Some(image),
+                "for {version}"
+            );
+        }
     }
 
     /// The toolchains that build from `builders/*` have their version baked
