@@ -1,0 +1,21 @@
+# Smallest manifest that uses everything builders/flatpak installs: the
+# freedesktop runtime and SDK, and the rust-stable extension.
+app-id: ninja.boop.PawsFixture
+runtime: org.freedesktop.Platform
+runtime-version: "25.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: paws-fixture
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: paws-fixture
+    buildsystem: simple
+    build-commands:
+      - rustc main.rs -o paws-fixture
+      - ./paws-fixture
+      - install -Dm755 paws-fixture /app/bin/paws-fixture
+    sources:
+      - type: file
+        path: main.rs

@@ -52,6 +52,9 @@ ARG FLATPAK_RUNTIME_VERSION=25.08
 # `docker-clean` (in every Debian/Ubuntu base image) deletes the .deb archives
 # after each apt run, which would leave the cache mount below permanently
 # empty -- see builders/README.md for the measurement.
+#
+# elfutils: flatpak-builder runs its eu-strip on every module that installs a
+# binary, but only recommends the package.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
@@ -60,7 +63,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        flatpak flatpak-builder fuse3 xvfb ca-certificates git curl
+        flatpak flatpak-builder elfutils fuse3 xvfb ca-certificates git curl
 
 RUN flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo && \
     flatpak install --system --noninteractive flathub \
