@@ -522,8 +522,11 @@ pub async fn serve(args: &McpServeArgs) -> anyhow::Result<()> {
         },
         PublishMode::Deny => {}
     }
-    let running = server.serve(rmcp::transport::io::stdio()).await?;
-    running.waiting().await?;
+    server
+        .serve(rmcp::transport::io::stdio())
+        .await?
+        .waiting()
+        .await?;
     Ok(())
 }
 
