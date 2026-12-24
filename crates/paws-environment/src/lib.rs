@@ -352,11 +352,17 @@ impl Default for TagAuthor<'static> {
 /// `git push`-ing a tag isn't an atomic pair with creating a Release either
 /// in the system this replaces.
 pub async fn push_tag(ctx: &CiContext, tag: &str, author: &TagAuthor<'_>) -> Result<()> {
+    create_tag(ctx, tag, author).await?;
     match ctx.provider {
-        Provider::GitHub => {
-            push_tag_github(ctx, tag, author).await?;
-            create_release_github(ctx, tag).await
-        }
+        Provider::GitHub => create_release_github(ctx, tag).await,
+    }
+}
+
+/// The tag half of [`push_tag`], for a caller that creates the release
+/// itself (`paws semver --push --asset` stages it as a draft first).
+pub async fn create_tag(ctx: &CiContext, tag: &str, author: &TagAuthor<'_>) -> Result<()> {
+    match ctx.provider {
+        Provider::GitHub => push_tag_github(ctx, tag, author).await,
     }
 }
 

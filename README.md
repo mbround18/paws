@@ -205,6 +205,15 @@ paws semver --base v1.0.0 --prefix v --branch main
 # worktree required.
 paws semver --branch main --push
 
+# Attach built files to that release. Files are checked before the tag is
+# created, and the release stays a draft until every upload is done, so
+# releases/latest never points at a release missing its files.
+paws semver --branch main --push --asset dist/addon.xpi --asset dist/updates.json
+
+# If an upload failed, the tag already exists; finish that release instead
+# of cutting another version. Pass every file again.
+paws release upload-assets --tag v1.0.1 --asset dist/addon.xpi --asset dist/updates.json
+
 # On a push to main, this automatically looks up the merged PR for that
 # commit and honors its major/minor/patch label (configurable via
 # --major-label/--minor-label/--patch-label) — no need to thread
