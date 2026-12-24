@@ -20,3 +20,6 @@ serde_json.workspace = true
 base64.workspace = true
 paws-core = { path = "../paws-core" }
 paws-dagger = { path = "../paws-dagger" }
+
+[dev-dependencies]
+paws-core = { path = "../paws-core", features = ["testing"] }
