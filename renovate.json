@@ -102,6 +102,16 @@
       "automerge": false
     },
     {
+      "description": "builders/java's main image stays on JDK 21: Gradle <=8.10 and the Kotlin compiler can't launch on a JDK 25 host (Kotlin rejects \"25.0.x.y\" outright), so a 21 -> 25 bump fails CI on every run. Adding a newer JDK means a new stage, as JDK 25 has. Digest and same-major updates still arrive for both FROM lines.",
+      "matchDepNames": [
+        "eclipse-temurin"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
       "description": "The .NET SDK pin (crates/paws-dotnet's DEFAULT_DOTNET_SDK_VERSION) tracks the current LTS, not simply the newest major -- .NET alternates LTS (even majors, 3 years) and STS (odd majors, 18 months), so a bump onto an STS release is a downgrade in supportability and needs a human's call. Same reasoning as the eclipse-temurin rule above.",
       "matchDepNames": [
         "mcr.microsoft.com/dotnet/sdk"
