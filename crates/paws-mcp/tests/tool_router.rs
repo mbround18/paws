@@ -20,11 +20,12 @@ async fn connect_with(
 ) -> (Client, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (server_transport, client_transport) = tokio::io::duplex(4096);
     let server_task = tokio::spawn(async move {
-        let server = paws_mcp::PawsMcpServer::new()
+        paws_mcp::PawsMcpServer::new()
             .with_publish_policy(policy)
             .serve(server_transport)
+            .await?
+            .waiting()
             .await?;
-        server.waiting().await?;
         anyhow::Ok(())
     });
     let client = ().serve(client_transport).await.expect("client connects");
