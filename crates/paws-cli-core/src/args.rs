@@ -856,6 +856,18 @@ pub struct SemverArgs {
     #[arg(long)]
     #[serde(default)]
     pub push: bool,
+    /// Attach this file to the release `--push` creates (repeatable). Every
+    /// file is checked before the tag is created, and the release stays a
+    /// draft until all of them are uploaded, so it is never public without
+    /// them. If an upload fails, the tag and draft remain: finish with
+    /// `paws release upload-assets --tag <version>`.
+    ///
+    /// CLI-only: skipped by serde/schemars, so an MCP client can't publish
+    /// arbitrary files from the host.
+    #[arg(long, value_name = "PATH", requires = "push")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub asset: Vec<String>,
     /// Tagger identity attributed to the pushed tag.
     #[arg(long, default_value = "paws-bot")]
     #[serde(default = "field_defaults::paws_bot_name")]
@@ -1097,6 +1109,26 @@ pub enum ReleaseCommand {
     /// (`{"release_id": .., "assets": {name: "sha256:.."}}`), to pass back to
     /// `paws release publish --expect-release-id/--expect-assets`.
     Manifest(ReleaseManifestArgs),
+    /// Attach files to an existing tag's release and publish it. Creates the
+    /// release as a draft (or reuses the draft a failed `paws semver --push
+    /// --asset` left), uploads every file, then publishes. Same-named files
+    /// already on the draft are replaced, so pass the full list when
+    /// retrying. A release that is already published is an error.
+    UploadAssets(ReleaseUploadAssetsArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleaseUploadAssetsArgs {
+    /// Existing release tag, e.g. "v1.2.3". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// File to attach (repeatable).
+    #[arg(long, value_name = "PATH", required = true)]
+    pub asset: Vec<String>,
 }
 
 #[derive(Debug, Clone, clap::Args)]

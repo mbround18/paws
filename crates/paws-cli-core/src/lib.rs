@@ -1721,9 +1721,13 @@ pub async fn run_semver(args: SemverArgs) -> anyhow::Result<()> {
         branch,
         pr,
         push,
+        asset,
         tagger_name,
         tagger_email,
     } = args;
+
+    // First, so a typo in a path can't leave a tag behind.
+    let assets = paws_release::check_release_assets(&asset)?;
 
     let ctx = paws_environment::CiContext::detect()
         .await
@@ -1784,13 +1788,39 @@ pub async fn run_semver(args: SemverArgs) -> anyhow::Result<()> {
             name: &tagger_name,
             email: &tagger_email,
         };
-        paws_environment::push_tag(&ctx, &version, &author)
-            .await
-            .with_context(|| format!("failed to push tag/release {version}"))?;
-        eprintln!("pushed tag {version} and created its release");
+        if assets.is_empty() {
+            paws_environment::push_tag(&ctx, &version, &author)
+                .await
+                .with_context(|| format!("failed to push tag/release {version}"))?;
+            eprintln!("pushed tag {version} and created its release");
+        } else {
+            paws_environment::create_tag(&ctx, &version, &author)
+                .await
+                .with_context(|| format!("failed to push tag {version}"))?;
+            let client = GitHubReleaseClient::new(ctx.owner, ctx.repo, ctx.token);
+            client
+                .publish_with_assets(&version, &semver_release_title(&version), &assets)
+                .await
+                .with_context(|| {
+                    format!(
+                        "tag {version} was pushed, but its release was not completed; finish it \
+                         with `paws release upload-assets --tag {version}` and the same --asset \
+                         flags"
+                    )
+                })?;
+            eprintln!(
+                "pushed tag {version} and published its release with {} asset(s)",
+                assets.len()
+            );
+        }
     }
 
     Ok(())
+}
+
+/// The title `paws semver --push` gives a release.
+fn semver_release_title(tag: &str) -> String {
+    format!("Release {tag}")
 }
 
 pub async fn run_changelog(args: ChangelogArgs) -> anyhow::Result<()> {
@@ -2498,6 +2528,9 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
     match command {
         Some(ReleaseCommand::Publish(publish)) => return run_release_publish(publish).await,
         Some(ReleaseCommand::Manifest(manifest)) => return run_release_manifest(manifest).await,
+        Some(ReleaseCommand::UploadAssets(upload)) => {
+            return run_release_upload_assets(upload).await;
+        }
         None => {}
     }
 
@@ -2685,6 +2718,26 @@ async fn run_release_manifest(args: ReleaseManifestArgs) -> anyhow::Result<()> {
     let (client, _repository) = release_client(args.repository).await?;
     let manifest = client.release_manifest(&tag).await?;
     println!("{}", serde_json::to_string(&manifest)?);
+    Ok(())
+}
+
+/// `paws release upload-assets`: publishes an existing tag's release with
+/// files attached.
+async fn run_release_upload_assets(args: ReleaseUploadAssetsArgs) -> anyhow::Result<()> {
+    let assets = paws_release::check_release_assets(&args.asset)?;
+    let tag = release_tag(args.tag)?;
+    let (client, repository) = release_client(args.repository).await?;
+    anyhow::ensure!(
+        client.tag_exists(&tag).await?,
+        "{repository} has no tag {tag}; push the tag first"
+    );
+    let id = client
+        .publish_with_assets(&tag, &semver_release_title(&tag), &assets)
+        .await?;
+    println!(
+        "release: published release {id} for {repository}@{tag} with {} asset(s)",
+        assets.len()
+    );
     Ok(())
 }
 

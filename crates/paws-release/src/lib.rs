@@ -525,7 +525,7 @@ fn plan_duplicate_cleanup(releases: &[ReleaseRef], tag: &str) -> Result<Option<D
     if !kept.draft {
         anyhow::bail!(
             "release {keep} for tag {tag} is already published; a release is immutable once \
-             published, so `--draft` will not upload into it. Cut a new tag instead."
+             published, so nothing is uploaded into it. Cut a new tag instead."
         );
     }
     let (delete, blocking): (Vec<&ReleaseRef>, Vec<&ReleaseRef>) = releases
@@ -745,6 +745,76 @@ fn github_asset_name(file_name: &str) -> String {
         .collect()
 }
 
+/// A local file to attach to a release, from [`check_release_assets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub path: PathBuf,
+    /// The name GitHub will list it under (see [`github_asset_name`]).
+    pub name: String,
+}
+
+/// Checks every `--asset` path before anything is tagged or uploaded, and
+/// reports every problem at once: a missing path, a directory, an empty file
+/// (GitHub rejects those), a leading dot (GitHub renames those), or two
+/// files that would replace each other under the same asset name.
+pub fn check_release_assets(paths: &[String]) -> Result<Vec<ReleaseAsset>> {
+    let mut assets: Vec<ReleaseAsset> = Vec::new();
+    let mut problems = Vec::new();
+    for path in paths {
+        let size = match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => {
+                problems.push(format!("{path} is not a file"));
+                continue;
+            }
+            Err(error) => {
+                problems.push(format!("{path}: {error}"));
+                continue;
+            }
+        };
+        let path = PathBuf::from(path);
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            problems.push(format!("{} has no usable file name", path.display()));
+            continue;
+        };
+        let name = github_asset_name(file_name);
+        if size == 0 {
+            problems.push(format!("{} is empty", path.display()));
+        }
+        if name.starts_with('.') {
+            problems.push(format!("{} would start with a dot", path.display()));
+        }
+        if let Some(other) = assets.iter().find(|asset| asset.name == name) {
+            problems.push(format!(
+                "{} and {} would both be uploaded as {name}",
+                other.path.display(),
+                path.display()
+            ));
+        }
+        assets.push(ReleaseAsset { path, name });
+    }
+    if problems.is_empty() {
+        return Ok(assets);
+    }
+    anyhow::bail!("can't attach these assets: {}", problems.join("; "))
+}
+
+/// The upload `Content-Type` for a file, by extension.
+fn asset_content_type(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        Some("gz" | "tgz") => "application/gzip",
+        Some("xpi") => "application/x-xpinstall",
+        Some("txt" | "sha256") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
 impl GitHubReleaseClient {
     pub fn new(owner: String, repo: String, token: String) -> Self {
         Self {
@@ -772,6 +842,17 @@ impl GitHubReleaseClient {
             return format!("{base}/repos/{}/{}", self.owner, self.repo);
         }
         format!("https://api.github.com/repos/{}/{}", self.owner, self.repo)
+    }
+
+    /// Asset uploads go to their own host.
+    fn upload_base(&self) -> String {
+        if self.base_override.is_some() {
+            return self.api_base();
+        }
+        format!(
+            "https://uploads.github.com/repos/{}/{}",
+            self.owner, self.repo
+        )
     }
 
     fn auth_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -822,7 +903,8 @@ impl GitHubReleaseClient {
     /// just created). Rather than treat that 422 as fatal, re-fetch by tag —
     /// the losing leg still gets a valid release id to upload its asset to.
     pub async fn get_or_create_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
-        self.get_or_create_release_as(tag, prerelease, false).await
+        self.get_or_create_release_as(tag, tag, prerelease, false)
+            .await
     }
 
     /// Same as [`get_or_create_release`](Self::get_or_create_release), but a
@@ -839,7 +921,8 @@ impl GitHubReleaseClient {
     /// published is an error rather than a reuse (see
     /// [`plan_duplicate_cleanup`]): uploading would replace live assets.
     pub async fn get_or_create_draft_release(&self, tag: &str, prerelease: bool) -> Result<u64> {
-        self.get_or_create_release_as(tag, prerelease, true).await
+        self.get_or_create_release_as(tag, tag, prerelease, true)
+            .await
     }
 
     /// The existing release a create should reuse: by tag for published
@@ -883,6 +966,7 @@ impl GitHubReleaseClient {
     async fn get_or_create_release_as(
         &self,
         tag: &str,
+        title: &str,
         prerelease: bool,
         draft: bool,
     ) -> Result<u64> {
@@ -893,7 +977,7 @@ impl GitHubReleaseClient {
         let create_url = format!("{}/releases", self.api_base());
         let body = serde_json::json!({
             "tag_name": tag,
-            "name": tag,
+            "name": title,
             "draft": draft,
             "prerelease": prerelease,
             "generate_release_notes": true,
@@ -1150,7 +1234,75 @@ impl GitHubReleaseClient {
         if let PublishTarget::AlreadyPublished(id) = target {
             return Ok(PublishOutcome::AlreadyPublished(id));
         }
+        self.publish_release_id(id, tag, expected).await?;
+        Ok(PublishOutcome::Published(id))
+    }
 
+    /// Whether `tag` exists as a git tag. Publishing a release for a tag
+    /// that doesn't would make GitHub create it on the default branch.
+    pub async fn tag_exists(&self, tag: &str) -> Result<bool> {
+        let url = format!("{}/git/ref/tags/{tag}", self.api_base());
+        let response = self
+            .auth_headers(self.client.get(&url))
+            .send()
+            .await
+            .context("failed to look up the tag")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            anyhow::bail!("unexpected status looking up {tag}: {}", response.status());
+        }
+        Ok(true)
+    }
+
+    /// Publishes the release for an existing `tag` with `assets` on it,
+    /// never showing it without them: stages a draft (reusing one a failed
+    /// run left behind), uploads every asset, checks they all arrived, and
+    /// only then publishes. An error at any step leaves the draft
+    /// unpublished, so calling this again resumes. A tag whose release is
+    /// already published is an error.
+    pub async fn publish_with_assets(
+        &self,
+        tag: &str,
+        title: &str,
+        assets: &[ReleaseAsset],
+    ) -> Result<u64> {
+        let id = self
+            .get_or_create_release_as(tag, title, false, true)
+            .await?;
+        for asset in assets {
+            self.upload_asset_with(
+                id,
+                &asset.path,
+                asset_content_type(&asset.path),
+                AssetUploadMode::Clobber,
+            )
+            .await?;
+        }
+        let staged = manifest_from_assets(id, &self.list_assets(id).await?)?;
+        let missing: Vec<&str> = assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .filter(|name| !staged.assets.contains_key(*name))
+            .collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "draft release {id} for tag {tag} is missing {} after uploading; not publishing it",
+                missing.join(", ")
+            );
+        }
+        self.publish_release_id(id, tag, Some(&staged)).await?;
+        Ok(id)
+    }
+
+    /// Flips draft release `id` to published and confirms it by re-reading.
+    async fn publish_release_id(
+        &self,
+        id: u64,
+        tag: &str,
+        expected: Option<&ReleaseManifest>,
+    ) -> Result<()> {
         let url = format!("{}/releases/{id}", self.api_base());
         let response = self
             .auth_headers(self.client.patch(&url))
@@ -1163,8 +1315,7 @@ impl GitHubReleaseClient {
             let text = response.text().await.unwrap_or_default();
             anyhow::bail!("failed to publish release {id} for tag {tag}: {status}: {text}");
         }
-        self.confirm_published(id, expected).await?;
-        Ok(PublishOutcome::Published(id))
+        self.confirm_published(id, expected).await
     }
 
     /// Re-reads release `id` after publishing it; see
@@ -1256,9 +1407,12 @@ impl GitHubReleaseClient {
         let bytes = tokio::fs::read(file_path)
             .await
             .context("failed to read archive for upload")?;
+        // The sanitized name is what GitHub would store anyway, and it needs
+        // no URL escaping: a raw `&` or `#` would cut the name short.
         let upload_url = format!(
-            "https://uploads.github.com/repos/{}/{}/releases/{release_id}/assets?name={file_name}",
-            self.owner, self.repo
+            "{}/releases/{release_id}/assets?name={}",
+            self.upload_base(),
+            github_asset_name(&file_name)
         );
 
         let response = self
@@ -2517,6 +2671,136 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, PublishOutcome::AlreadyPublished(31));
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    // --- publishing with assets -----------------------------------------------
+
+    fn asset_dir(name: &str) -> PathBuf {
+        paws_core::test_support::scratch_dir("release", name)
+    }
+
+    fn write_asset(dir: &Path, name: &str, content: &str) -> String {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn asset_checks_report_every_problem_at_once() {
+        let dir = asset_dir("asset-problems");
+        let paths = [
+            write_asset(&dir, "a/updates.json", "{}"),
+            write_asset(&dir, "b/updates.json", "{}"),
+            write_asset(&dir, "empty.xpi", ""),
+            write_asset(&dir, ".hidden", "x"),
+            dir.join("typo.xpi").to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        let error = check_release_assets(&paths).unwrap_err().to_string();
+        for expected in [
+            "both be uploaded as updates.json",
+            "empty.xpi is empty",
+            ".hidden would start with a dot",
+            "typo.xpi: ",
+            "is not a file",
+        ] {
+            assert!(error.contains(expected), "missing {expected:?}: {error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn asset_content_types_fall_back_to_octet_stream() {
+        for (file, expected) in [
+            ("updates.json", "application/json"),
+            ("a.XPI", "application/x-xpinstall"),
+            ("pkg-1.0.0.tgz", "application/gzip"),
+            ("a.bin", "application/octet-stream"),
+            ("LICENSE", "application/octet-stream"),
+        ] {
+            assert_eq!(asset_content_type(Path::new(file)), expected, "for {file}");
+        }
+    }
+
+    /// The point of the feature: draft, upload, check, and only then publish.
+    #[tokio::test]
+    async fn assets_are_uploaded_to_a_draft_before_it_is_published() {
+        let dir = asset_dir("asset-publish");
+        let assets = check_release_assets(&[write_asset(&dir, "my&addon.xpi", "xpi")]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ours = serde_json::json!([{"id": 40, "tag_name": "v1.0.0", "draft": true}]);
+        let uploaded = serde_json::json!([{"name": "my.addon.xpi", "digest": "sha256:aa"}]);
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([]),
+                serde_json::json!({"id": 40}),
+                // converge: three listings
+                ours.clone(),
+                ours.clone(),
+                ours,
+                // existing assets, then the upload
+                serde_json::json!([]),
+                serde_json::json!({}),
+                uploaded.clone(),
+                // PATCH, re-read, re-list
+                serde_json::json!({}),
+                serde_json::json!({"id": 40, "draft": false}),
+                uploaded,
+            ],
+        ));
+
+        let id = client_for(addr)
+            .publish_with_assets("v1.0.0", "Release v1.0.0", &assets)
+            .await
+            .unwrap();
+        assert_eq!(id, 40);
+
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("POST /repos/octo/repo/releases "));
+        assert!(requests[1].contains("\"draft\":true"), "{}", requests[1]);
+        assert!(requests[1].contains("\"name\":\"Release v1.0.0\""));
+        assert!(
+            requests[6].starts_with("POST /repos/octo/repo/releases/40/assets?name=my.addon.xpi "),
+            "{}",
+            requests[6]
+        );
+        assert!(requests[6].contains("application/x-xpinstall"));
+        assert!(requests[8].starts_with("PATCH /repos/octo/repo/releases/40 "));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A retry reuses the draft a failed run left, and an asset that did not
+    /// arrive keeps the release unpublished: no PATCH is sent.
+    #[tokio::test]
+    async fn a_missing_asset_leaves_the_draft_unpublished() {
+        let dir = asset_dir("asset-missing");
+        let assets = check_release_assets(&[write_asset(&dir, "updates.json", "{}")]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([{"id": 31, "tag_name": "v1.0.0", "draft": true}]),
+                serde_json::json!([]),
+                serde_json::json!({}),
+                serde_json::json!([]),
+            ],
+        ));
+
+        let error = client_for(addr)
+            .publish_with_assets("v1.0.0", "Release v1.0.0", &assets)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing updates.json"), "{error}");
+        assert!(error.contains("not publishing"), "{error}");
+
+        let requests = server.await.unwrap();
+        assert!(requests.iter().all(|request| !request.starts_with("PATCH")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // --- pagination -----------------------------------------------------------
