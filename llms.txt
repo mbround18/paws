@@ -113,6 +113,7 @@ Compute the next semantic version from PR labels or an explicit increment, match
 - `--branch` (default: `main`) — Branch name used for fallback inference when no configured label matches
 - `--pr` — Whether this is a PR build (produces a `-pr.<sha>` prerelease)
 - `--push` — Create and push the computed version as an annotated git tag, then create a matching GitHub Release with auto-generated notes (GitHub's git/tags + git/refs + releases APIs — no local git identity or worktree needed). Replaces a hand-rolled `git tag`/`git push`/`gh release create` step in the calling workflow
+- `--asset` — Attach this file to the release `--push` creates (repeatable). Every file is checked before the tag is created, and the release stays a draft until all of them are uploaded, so it is never public without them. If an upload fails, the tag and draft remain: finish with `paws release upload-assets --tag <version>`
 - `--tagger-name` (default: `paws-bot`) — Tagger identity attributed to the pushed tag
 - `--tagger-email` (default: `paws-bot@users.noreply.github.com`) — Email attributed to the pushed tag, alongside --tagger-name
 
@@ -185,6 +186,14 @@ Print the tag's release id and every asset's sha256 digest as JSON (`{"release_i
 
 - `--tag` — Release tag, e.g. "v0.0.1-prerelease.1". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
+
+## paws release upload-assets
+
+Attach files to an existing tag's release and publish it. Creates the release as a draft (or reuses the draft a failed `paws semver --push --asset` left), uploads every file, then publishes. Same-named files already on the draft are replaced, so pass the full list when retrying. A release that is already published is an error
+
+- `--tag` — Existing release tag, e.g. "v1.2.3". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
+- `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
+- `--asset` — File to attach (repeatable)
 
 ## paws mcp
 
