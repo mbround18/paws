@@ -12,7 +12,9 @@ make ci-all    # both: what the required checks and a release run
 
 Run `make hooks` once to install a pre-push hook that does this for you: `make ci` on every push,
 plus `make ci-e2e` when Docker and `dagger` are available (`PAWS_PREPUSH_E2E=0 git push` skips the
-dagger legs for a quick push; CI still runs them).
+dagger legs for a quick push; CI still runs them). If it rejects a push, its last line names the
+failed step, and `.git/paws-pre-push.log` has the full output. Re-run `make hooks` when
+`.githooks/pre-push` changes.
 
 `make ci-e2e` needs Docker and the `dagger` CLI, and it pulls the same floating toolchain images CI
 does (`node:lts-trixie`, `rust:1-bookworm`, ...). That makes it the place an upstream image change
