@@ -1205,7 +1205,7 @@ pub async fn ensure_available() -> Result<()> {
 /// customManager in `renovate.json`), so it moves on a reviewed commit, never
 /// on whatever an upstream install script serves that day (security review
 /// S-11).
-pub const DEFAULT_DAGGER_VERSION: &str = "v0.21.12";
+pub const DEFAULT_DAGGER_VERSION: &str = "v1.0.0";
 
 /// Where `dagger` release archives and their `checksums.txt` are published.
 const DAGGER_RELEASES_URL: &str = "https://github.com/dagger/dagger/releases/download";
