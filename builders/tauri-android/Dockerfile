@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Builder for Tauri apps on Android. JDK 17 + Android SDK (platform-tools,
 # a platform, build-tools, the NDK) + Rust's Android cross targets + Node
