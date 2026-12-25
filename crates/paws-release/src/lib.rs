@@ -199,6 +199,11 @@ pub fn prebuilt_image_candidate(builder_dir: &str, version: &str) -> String {
 /// wrapper from arriving through the source tree or the image instead.
 const NO_RUSTC_WRAPPER: &str = "";
 
+/// Set to the release version (the tag without its `v`) for every release
+/// build. A crate can read it with `option_env!` to report the release it was
+/// built for, since `Cargo.toml`'s version need not follow the release tags.
+const RELEASE_VERSION_ENV: &str = "PAWS_RELEASE_VERSION";
+
 /// Builds the `dagger core` chain that cross-compiles one release target and
 /// exports the binary — split out as a pure function so the step *order* is
 /// testable without a Dagger engine.
@@ -222,6 +227,10 @@ fn cross_build_pipeline_args(
         .workdir("/src")
         .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
+        .env(
+            RELEASE_VERSION_ENV,
+            request.builder_version.trim_start_matches('v'),
+        )
         .exec([
             "cargo",
             "build",
@@ -332,6 +341,10 @@ pub async fn build_binary_local(
         .workdir("/src")
         .env("RUSTC_WRAPPER", NO_RUSTC_WRAPPER)
         .exec(["rustup", "target", "add", request.triple])
+        .env(
+            RELEASE_VERSION_ENV,
+            request.builder_version.trim_start_matches('v'),
+        )
         .exec([
             "cargo",
             "build",
@@ -2043,7 +2056,7 @@ mod tests {
             triple: "aarch64-unknown-linux-gnu",
             package: "paws-cli",
             binary_name: "paws",
-            builder_version: "v1",
+            builder_version: "v0.0.1-prerelease.9",
         };
         let args = cross_build_pipeline_args(
             "ghcr.io/example/builders:linux-gnu",
@@ -2072,6 +2085,14 @@ mod tests {
             .expect("release builds pin RUSTC_WRAPPER");
         assert_eq!(args[wrapper + 1], "--value=");
         assert!(wrapper < build);
+
+        // The build is told which release it is for, without the "v".
+        let version = args
+            .iter()
+            .position(|a| a == "--name=PAWS_RELEASE_VERSION")
+            .expect("release builds are given the release version");
+        assert_eq!(args[version + 1], "--value=0.0.1-prerelease.9");
+        assert!(version < build);
 
         // The export chain still terminates the pipeline.
         assert_eq!(args[args.len() - 4], "file");
@@ -2109,7 +2130,8 @@ mod tests {
         assert!(
             !args.iter().any(|a| a.contains("sccache")
                 || a.contains("SCCACHE_")
-                || a.contains("AWS_")
+                // paws's own `PAWS_*` names contain "AWS_" too.
+                || a.replace("PAWS_", "").contains("AWS_")
                 || a == "with-secret-variable"),
             "{args:?}"
         );

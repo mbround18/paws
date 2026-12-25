@@ -220,6 +220,15 @@ runs:
             echo "::error::verify is \"true\" but the gh CLI is not on PATH; it is needed to check the attestation"
             exit 1
           fi
+          # An older gh fails the check itself with "unknown command" or
+          # "unknown flag", which would read as a bad archive.
+          case "$(gh attestation verify --help 2>&1 || true)" in
+            *--signer-workflow*) ;;
+            *)
+              echo "::error::verify is \"true\" but this gh CLI ($(gh --version | head -n 1)) is too old: it has no \`gh attestation verify --signer-workflow\`. Update gh on the runner. Nothing was installed."
+              exit 1
+              ;;
+          esac
           echo "Verifying build provenance of $archive"
           if ! gh attestation verify "$tmp_dir/$archive" --repo mbround18/paws \
               --signer-workflow mbround18/paws/.github/workflows/release.yaml; then
