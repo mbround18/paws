@@ -112,7 +112,7 @@ major release will make it the default; see
 Pin the install script the same way: fetch it from a tag rather than `main`, and set `PAWS_VERSION`.
 
 To also check the binary's build-provenance attestation, set `verify: "true"` on `paws-up`, or
-`PAWS_VERIFY=1` for the install script (needs the `gh` CLI). Releases from before attestations were
+`PAWS_VERIFY=1` for the install script (needs a recent `gh` CLI). Releases from before attestations were
 added have none and fail the check; see
 [`actions/paws-up`](actions/paws-up/README.md#verifying-the-binary).
 

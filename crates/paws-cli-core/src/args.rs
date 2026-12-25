@@ -79,9 +79,17 @@ pub mod field_defaults {
     }
 }
 
+/// What `paws --version` reports: the release this binary was built for (set
+/// by `paws release` in the build container), or the crate version for a
+/// build from source.
+const VERSION: &str = match option_env!("PAWS_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// paws: run-anywhere CI/CD pipelines, backed by Dagger.
 #[derive(Debug, Parser)]
-#[command(name = "paws", version, about)]
+#[command(name = "paws", version = VERSION, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

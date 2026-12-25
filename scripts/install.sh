@@ -26,6 +26,17 @@ if [ "$verify" = 1 ] && ! command -v gh >/dev/null 2>&1; then
   echo "PAWS_VERIFY=1 needs the gh CLI (https://cli.github.com) to check the attestation, and it is not on PATH" >&2
   exit 1
 fi
+# An older gh fails the check itself with "unknown command" or "unknown flag",
+# which would read as a bad archive.
+if [ "$verify" = 1 ]; then
+  case "$(gh attestation verify --help 2>&1 || true)" in
+    *--signer-workflow*) ;;
+    *)
+      echo "PAWS_VERIFY=1 needs a newer gh CLI: this one ($(gh --version | head -n 1)) has no \`gh attestation verify --signer-workflow\`. Update it (https://cli.github.com) and try again. Nothing was downloaded or installed." >&2
+      exit 1
+      ;;
+  esac
+fi
 
 os=""
 case "$(uname -s)" in
