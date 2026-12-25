@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Builder for x86_64-unknown-linux-gnu (native) and aarch64-unknown-linux-gnu
 # (cross, via a Debian cross-gcc). Built through Dagger, not `docker build`

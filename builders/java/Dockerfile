@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Builder for `paws ci --toolchain java`/`kotlin`: JDK 21 + JDK 25 side by
 # side under /usr/lib/jvm/ -- the location Gradle's own toolchain

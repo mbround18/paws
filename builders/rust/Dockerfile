@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.29
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # Builder for `paws ci --toolchain rust --coverage`: the same `rust:1-bookworm` base every plain
 # `paws ci --toolchain rust` run already pulls directly, plus `cargo-llvm-cov` and the
