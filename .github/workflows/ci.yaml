@@ -579,6 +579,20 @@ jobs:
           # nowhere. (-c, not -q, keeps the count safe under pipefail.)
           [ "$(grep -c expected-probe-value <<<"$output" || true)" -eq 0 ]
 
+      # Dagger resolves a secret reference (`--secret=env://NAME`) only when the
+      # chain runs, so a form the engine refuses passes every unit test.
+      - name: paws run hands the container a secret variable
+        working-directory: examples/docker-fixture
+        env:
+          PAWS_PROBE_TOKEN: expected-token-value
+        run: |
+          set -euo pipefail
+          output="$(paws run --image alpine:3 --env PAWS_PROBE_TOKEN -- \
+            sh -c 'test "$(printf %s "$PAWS_PROBE_TOKEN" | wc -c)" -eq 20 && echo "secret-probe=$((40 + 2))"' 2>&1)"
+          echo "$output"
+          grep -q "secret-probe=42" <<<"$output"  # the echo's result, not the command line
+          [ "$(grep -c expected-token-value <<<"$output" || true)" -eq 0 ]
+
       # One invocation, two images out of one Dockerfile. Both builds run
       # against this job's engine, so the stage they share is built for the
       # first and reused by the second.

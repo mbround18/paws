@@ -685,7 +685,7 @@ mod tests {
             [
                 "with-secret-variable",
                 "--name=GITHUB_TOKEN",
-                "--secret=env:GITHUB_TOKEN"
+                "--secret=env://GITHUB_TOKEN"
             ]
         );
         assert!(!args.iter().any(|a| a == "with-env-variable"));

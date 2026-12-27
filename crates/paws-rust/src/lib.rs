@@ -317,14 +317,14 @@ mod tests {
                 env_value(secret),
                 (
                     "with-secret-variable".into(),
-                    format!("--secret=env:SCCACHE_{secret}")
+                    format!("--secret=env://SCCACHE_{secret}")
                 )
             );
         }
         assert!(
-            !args.iter().any(|a| a == "--secret=env:AWS_ACCESS_KEY_ID"
-                || a == "--secret=env:AWS_SECRET_ACCESS_KEY"
-                || a == "--secret=env:AWS_SESSION_TOKEN"),
+            !args.iter().any(|a| a == "--secret=env://AWS_ACCESS_KEY_ID"
+                || a == "--secret=env://AWS_SECRET_ACCESS_KEY"
+                || a == "--secret=env://AWS_SESSION_TOKEN"),
             "the generic host AWS_* variables are never read"
         );
         assert!(
