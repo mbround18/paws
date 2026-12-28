@@ -14,6 +14,6 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr = "3.0.0"
+serde-saphyr = "3.2.0"
 semver.workspace = true
 paws-core = { path = "../paws-core" }

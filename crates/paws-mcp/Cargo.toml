@@ -29,4 +29,4 @@ gag.workspace = true
 # top of the workspace `rmcp` dependency's `server`/`transport-io`/`macros`
 # features, purely for driving the server over an in-process transport in
 # tests — production code never needs an MCP client.
-rmcp = { version = "3.12", features = ["client"] }
+rmcp = { version = "3.17", features = ["client"] }

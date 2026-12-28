@@ -118,12 +118,12 @@ serde_json = "1"
 # for a Rust project's config, and the only place this workspace needs TOML
 # parsing at run time.
 toml = "1.2"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "fs", "io-util"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "process", "time", "fs", "io-util"] }
 semver = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 base64 = "0.23"
 schemars = "1"
-rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.17", features = ["server", "transport-io", "macros"] }
 gag = "1"
 async-trait = "0.1"
 chrono = "0.4"

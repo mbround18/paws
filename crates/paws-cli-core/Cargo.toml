@@ -53,7 +53,7 @@ serde_json.workspace = true
 schemars.workspace = true
 # Replace the deprecated unsafe-libyaml YAML parser with a safe parser that still
 # supports Serde-based parsing for action manifests and similar YAML artifacts.
-serde-saphyr = "3.0.0"
+serde-saphyr = "3.2.0"
 
 [dev-dependencies]
 base64.workspace = true
