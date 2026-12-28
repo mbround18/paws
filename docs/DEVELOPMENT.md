@@ -132,7 +132,10 @@ see `docs/ROADMAP.md`'s "Current coverage" for the running tally of what's been 
   pipelines against `./builders/*` Dockerfiles) — never a direct `docker`/`cross` spawn, so
   `paws release` needs nothing beyond the `dagger` CLI. Only the GitHub REST API calls (plain
   HTTPS, no process spawn) and packaging (`zip`, a host utility, not a second build backend)
-  fall outside that seam.
+  fall outside that seam. The `signing` module (`paws release sign`/`verify`) is the other
+  exception: it runs on a developer's machine, and rebuilds with the project's own
+  `[release.signing]` command, `git` and `ssh-keygen`. The signature format and its check belong
+  to the shared `mbr-release-signing` crate; paws never reads the private key.
 - `crates/paws-node` — native multi-package-manager Node support: detects npm/yarn/pnpm/bun
   (lockfile-first, falling back to `package.json`'s `packageManager` field) and Vite/Next.js
   frameworks, and builds the `dagger core` pipeline `paws ci --toolchain node` runs. No `dagger`

@@ -23,6 +23,13 @@
 //! [defaults]
 //! registry = "ghcr.io"
 //! changelog_path = "CHANGELOG.md"
+//!
+//! # How `paws release sign` rebuilds a release, and whose keys may sign it.
+//! [release.signing]
+//! build = "make release-files"
+//! output = "dist/release"
+//! required = ["app.zip"]
+//! keys = ["ssh-ed25519 AAAA... release"]
 //! ```
 
 use std::collections::BTreeMap;
@@ -52,6 +59,33 @@ pub struct PawsConfig {
     /// The pre-existing [`PipelineDefaults`] contract, now actually loadable.
     #[serde(default)]
     pub defaults: PipelineDefaults,
+    #[serde(default)]
+    pub release: ReleaseConfig,
+}
+
+/// The `[release]` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseConfig {
+    /// Set in repositories whose releases are signed.
+    pub signing: Option<SigningConfig>,
+}
+
+/// `[release.signing]`: what `paws release sign` and `paws release verify`
+/// need to know about a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningConfig {
+    /// Shell command that rebuilds the release files from a clean checkout.
+    /// It is given the version, without its `v`, as `$VERSION`.
+    pub build: String,
+    /// The folder `build` fills, relative to the repository root.
+    pub output: String,
+    /// Files that must match their rebuilt copy, or nothing is signed.
+    #[serde(default)]
+    pub required: Vec<String>,
+    /// The public keys (`.pub` lines) a release may be signed with.
+    pub keys: Vec<String>,
 }
 
 impl PawsConfig {
@@ -198,5 +232,23 @@ changelog_path = "docs/CHANGELOG.md"
         assert_eq!(config.toolchain_version("node"), Some("20"));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn release_signing_is_optional_and_rejects_typos() {
+        let parsed: PawsConfig = toml::from_str(
+            "[release.signing]\nbuild = \"make\"\noutput = \"dist\"\nkeys = [\"ssh-ed25519 A\"]\n",
+        )
+        .unwrap();
+        let signing = parsed.release.signing.unwrap();
+        assert_eq!(signing.output, "dist");
+        assert_eq!(signing.required, Vec::<String>::new());
+
+        assert_eq!(
+            toml::from_str::<PawsConfig>("").unwrap().release.signing,
+            None
+        );
+        let typo = "[release.signing]\nbuild = \"m\"\noutput = \"d\"\nkeys = []\nrequire = []\n";
+        assert!(toml::from_str::<PawsConfig>(typo).is_err());
     }
 }

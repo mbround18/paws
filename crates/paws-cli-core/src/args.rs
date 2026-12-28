@@ -876,6 +876,13 @@ pub struct SemverArgs {
     #[serde(skip)]
     #[schemars(skip)]
     pub asset: Vec<String>,
+    /// Leave the release `--push` creates as a draft with its --asset files,
+    /// instead of publishing it. For releases that are signed first: run
+    /// `paws release sign`, then `paws release publish`.
+    #[arg(long, requires = "asset")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub draft: bool,
     /// Tagger identity attributed to the pushed tag.
     #[arg(long, default_value = "paws-bot")]
     #[serde(default = "field_defaults::paws_bot_name")]
@@ -1123,6 +1130,52 @@ pub enum ReleaseCommand {
     /// already on the draft are replaced, so pass the full list when
     /// retrying. A release that is already published is an error.
     UploadAssets(ReleaseUploadAssetsArgs),
+    /// Sign a draft release with your own SSH key. Run it on your machine,
+    /// inside the project: it fetches the tag, rebuilds the files from it,
+    /// shows which ones are the same byte for byte, and signs those once you
+    /// type yes. Needs `[release.signing]` in the tagged commit's paws.toml.
+    Sign(ReleaseSignArgs),
+    /// Check that every file of a release, draft or published, is signed by
+    /// a key you trust. Fails if anything is unsigned, changed or missing.
+    Verify(ReleaseVerifyArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleaseSignArgs {
+    /// Tag of the draft release, e.g. "v1.2.3".
+    #[arg(long)]
+    pub tag: String,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin`
+    /// remote, which it has to match.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// SSH private key to sign with; only `ssh-keygen` reads it. Falls back
+    /// to $`RELEASE_KEY`.
+    #[arg(long, value_name = "PATH")]
+    pub key: Option<std::path::PathBuf>,
+    /// Rebuild and compare, but sign and upload nothing.
+    #[arg(long, conflicts_with = "publish")]
+    pub dry_run: bool,
+    /// Also publish the release once its signature is on it. Without this it
+    /// stays a draft for `paws release publish`.
+    #[arg(long)]
+    pub publish: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReleaseVerifyArgs {
+    /// Release tag, e.g. "v1.2.3". Falls back to
+    /// $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`).
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin`
+    /// remote.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// Public key file (`.pub`) to trust (repeatable). Without it, the
+    /// `[release.signing]` keys of the paws.toml in this folder are used.
+    #[arg(long, value_name = "PATH")]
+    pub key: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -1137,6 +1190,10 @@ pub struct ReleaseUploadAssetsArgs {
     /// File to attach (repeatable).
     #[arg(long, value_name = "PATH", required = true)]
     pub asset: Vec<String>,
+    /// Stop at the draft instead of publishing it, so it can be signed first
+    /// (`paws release sign`, then `paws release publish`).
+    #[arg(long)]
+    pub draft: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -1187,8 +1244,51 @@ impl DockerArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::DockerArgs;
+    use super::{DockerArgs, ReleaseCommand, SemverArgs};
     use clap::Parser;
+
+    #[derive(Parser)]
+    struct SemverCli {
+        #[command(flatten)]
+        semver: SemverArgs,
+    }
+
+    #[derive(Parser)]
+    struct ReleaseCli {
+        #[command(subcommand)]
+        command: ReleaseCommand,
+    }
+
+    #[test]
+    fn a_draft_needs_files_to_hold() {
+        let parse = |args: &[&str]| SemverCli::try_parse_from(args);
+        assert!(
+            parse(&["paws", "--push", "--asset", "a", "--draft"])
+                .unwrap()
+                .semver
+                .draft
+        );
+        assert!(
+            !parse(&["paws", "--push", "--asset", "a"])
+                .unwrap()
+                .semver
+                .draft
+        );
+        // Without files paws makes no release at all, draft or otherwise.
+        assert!(parse(&["paws", "--push", "--draft"]).is_err());
+    }
+
+    #[test]
+    fn signing_publishes_only_when_asked_and_never_on_a_dry_run() {
+        let parse = |extra: &[&str]| {
+            ReleaseCli::try_parse_from([&["paws", "sign", "--tag", "v1"], extra].concat())
+        };
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            ReleaseCommand::Sign(sign) if !sign.publish && !sign.dry_run
+        ));
+        assert!(parse(&["--dry-run", "--publish"]).is_err());
+    }
 
     #[derive(Parser)]
     struct DockerCli {

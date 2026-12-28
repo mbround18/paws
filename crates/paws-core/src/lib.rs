@@ -12,7 +12,7 @@ pub mod toolchain;
 pub mod version;
 
 pub use builders::write_builder_dockerfile;
-pub use config::PawsConfig;
+pub use config::{PawsConfig, SigningConfig};
 pub use container::{Base, CacheMount, ContainerOptions, Export};
 pub use fsutil::{find_files, find_files_with_extension};
 pub use pipeline::{GENERATED_DOCKERFILE, Pipeline, builder_build_args, csv_join};
