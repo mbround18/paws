@@ -199,7 +199,7 @@ Attach files to an existing tag's release and publish it. Creates the release as
 
 ## paws release sign
 
-Sign a draft release with your own SSH key. Run it on your machine, inside the project: it fetches the tag, rebuilds the files from it, shows which ones are the same byte for byte, and signs those once you type yes. Needs `[release.signing]` in the tagged commit's paws.toml
+Sign a draft release with your own SSH key. Run it on your machine, inside the project: it fetches the tag, rebuilds the files from it, shows which ones are the same byte for byte, and signs those once you answer y. Needs `[release.signing]` in the tagged commit's paws.toml
 
 - `--tag` — Tag of the draft release, e.g. "v1.2.3"
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin` remote, which it has to match
