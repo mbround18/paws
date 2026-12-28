@@ -1,6 +1,6 @@
 ---
-# `ansible.posix` is not bundled with ansible-core, so the playbook below
-# only resolves in a clean container because this file installs it — which
-# is exactly the galaxy step the pipeline runs first.
+# Makes the pipeline run its galaxy step. The `ansible` package from PyPI
+# (see pyproject.toml) already bundles `ansible.posix`, so that step finds it
+# installed and downloads nothing from galaxy.ansible.com.
 collections:
   - name: ansible.posix

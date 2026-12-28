@@ -286,7 +286,7 @@ The main jobs in `.github/workflows/ci.yaml`:
   `fail-fast: false` — one language's regression shouldn't hide another's. Gated to
   `pull_request` only (`if: github.event_name == 'pull_request'`), unlike `ci-e2e` above, which
   runs on every trigger including the release gate: these nine legs pull real dependencies from
-  rubygems/packagist/nuget.org/hex.pm/galaxy.ansible.com at run time, and a release shouldn't be blocked by an
+  rubygems/packagist/nuget.org/hex.pm/PyPI at run time, and a release shouldn't be blocked by an
   outage at a registry it doesn't otherwise depend on. Not a latency decision — measured, the
   nine legs run in parallel at 0-1m each inside a 2-minute CI gate whose critical path is
   `paws ci end-to-end (dagger)` regardless. Inside a reusable workflow `github.event_name` is the

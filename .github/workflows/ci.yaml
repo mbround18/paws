@@ -295,7 +295,7 @@ jobs:
     name: paws ci ${{ matrix.toolchain }} (${{ matrix.fixture }})
     # Pull requests only, deliberately — unlike `ci-e2e` above, which stays
     # on every trigger. These ten legs each install real dependencies from
-    # rubygems/packagist/nuget.org/hex.pm/galaxy.ansible.com at run time, so an outage at any
+    # rubygems/packagist/nuget.org/hex.pm/PyPI at run time, so an outage at any
     # one of those would block an unrelated release that has nothing to do
     # with that language. Measured before scoping this: they are *not* a
     # release-latency problem (all ten run in parallel, 0-1m each, against
@@ -578,6 +578,20 @@ jobs:
           # The fixture holds only the value's hash, so the value itself may appear
           # nowhere. (-c, not -q, keeps the count safe under pipefail.)
           [ "$(grep -c expected-probe-value <<<"$output" || true)" -eq 0 ]
+
+      # Dagger resolves a secret reference (`--secret=env://NAME`) only when the
+      # chain runs, so a form the engine refuses passes every unit test.
+      - name: paws run hands the container a secret variable
+        working-directory: examples/docker-fixture
+        env:
+          PAWS_PROBE_TOKEN: expected-token-value
+        run: |
+          set -euo pipefail
+          output="$(paws run --image alpine:3 --env PAWS_PROBE_TOKEN -- \
+            sh -c 'test "$(printf %s "$PAWS_PROBE_TOKEN" | wc -c)" -eq 20 && echo "secret-probe=$((40 + 2))"' 2>&1)"
+          echo "$output"
+          grep -q "secret-probe=42" <<<"$output"  # the echo's result, not the command line
+          [ "$(grep -c expected-token-value <<<"$output" || true)" -eq 0 ]
 
       # One invocation, two images out of one Dockerfile. Both builds run
       # against this job's engine, so the stage they share is built for the

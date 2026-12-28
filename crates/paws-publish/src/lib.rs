@@ -637,7 +637,7 @@ mod tests {
                 "--args=cargo,package".to_string(),
                 "with-secret-variable".to_string(),
                 "--name=CARGO_REGISTRY_TOKEN".to_string(),
-                "--secret=env:CARGO_REGISTRY_TOKEN".to_string(),
+                "--secret=env://CARGO_REGISTRY_TOKEN".to_string(),
                 "with-exec".to_string(),
                 "--args=cargo,publish".to_string(),
                 "stdout".to_string(),

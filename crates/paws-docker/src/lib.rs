@@ -1056,8 +1056,8 @@ pub fn docker_hub_tags<'a>(tags: &'a [String], extra_registries: &[String]) -> V
 /// `Container.withRegistryAuth` (Dagger's own primitive — bypasses
 /// `dockerRelease` entirely, which has no way to authenticate to a
 /// registry it doesn't already hardcode). `token_env_var` is read from the
-/// *calling* environment via Dagger's `env:NAME` secret-reference syntax —
-/// verified for real that `--secret=env:VAR_NAME` resolves correctly
+/// *calling* environment via Dagger's `env://NAME` secret-reference syntax —
+/// verified for real that `--secret=env://VAR_NAME` resolves correctly
 /// against a live Dagger engine, not just documented behavior. One call
 /// publishes exactly one tag — `dagger core` chains are strictly linear
 /// (`Container.publish` returns the published address, not a `Container`,
@@ -1170,7 +1170,7 @@ pub fn native_publish_pipeline_args(
         "with-registry-auth".into(),
         format!("--address={}", publish.registry),
         format!("--username={}", publish.username),
-        format!("--secret=env:{}", publish.token_env_var),
+        format!("--secret=env://{}", publish.token_env_var),
         "publish".into(),
         format!("--address={}", publish.tag_address),
     ]);
@@ -2825,7 +2825,7 @@ GITHUB_SHA: ${GITHUB_SHA:-}
                 "with-registry-auth".to_string(),
                 "--address=myco.jfrog.io".to_string(),
                 "--username=deploy-bot".to_string(),
-                "--secret=env:MYCO_JFROG_IO_TOKEN".to_string(),
+                "--secret=env://MYCO_JFROG_IO_TOKEN".to_string(),
                 "publish".to_string(),
                 "--address=myco.jfrog.io/steamcmd:base-v0.1.0".to_string(),
             ]

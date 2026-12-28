@@ -201,7 +201,7 @@ mod tests {
 
         let secret = position("with-secret-variable");
         assert_eq!(args[secret + 1], "--name=AWS_ACCESS_KEY_ID");
-        assert_eq!(args[secret + 2], "--secret=env:SCCACHE_AWS_ACCESS_KEY_ID");
+        assert_eq!(args[secret + 2], "--secret=env://SCCACHE_AWS_ACCESS_KEY_ID");
         assert!(secret < position("--args=cargo,test"));
     }
 
