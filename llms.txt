@@ -114,6 +114,7 @@ Compute the next semantic version from PR labels or an explicit increment, match
 - `--pr` — Whether this is a PR build (produces a `-pr.<sha>` prerelease)
 - `--push` — Create and push the computed version as an annotated git tag, then create a matching GitHub Release with auto-generated notes (GitHub's git/tags + git/refs + releases APIs — no local git identity or worktree needed). Replaces a hand-rolled `git tag`/`git push`/`gh release create` step in the calling workflow
 - `--asset` — Attach this file to the release `--push` creates (repeatable). Every file is checked before the tag is created, and the release stays a draft until all of them are uploaded, so it is never public without them. If an upload fails, the tag and draft remain: finish with `paws release upload-assets --tag <version>`
+- `--draft` — Leave the release `--push` creates as a draft with its --asset files, instead of publishing it. For releases that are signed first: run `paws release sign`, then `paws release publish`
 - `--tagger-name` (default: `paws-bot`) — Tagger identity attributed to the pushed tag
 - `--tagger-email` (default: `paws-bot@users.noreply.github.com`) — Email attributed to the pushed tag, alongside --tagger-name
 
@@ -194,6 +195,25 @@ Attach files to an existing tag's release and publish it. Creates the release as
 - `--tag` — Existing release tag, e.g. "v1.2.3". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`
 - `--asset` — File to attach (repeatable)
+- `--draft` — Stop at the draft instead of publishing it, so it can be signed first (`paws release sign`, then `paws release publish`)
+
+## paws release sign
+
+Sign a draft release with your own SSH key. Run it on your machine, inside the project: it fetches the tag, rebuilds the files from it, shows which ones are the same byte for byte, and signs those once you type yes. Needs `[release.signing]` in the tagged commit's paws.toml
+
+- `--tag` — Tag of the draft release, e.g. "v1.2.3"
+- `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin` remote, which it has to match
+- `--key` — SSH private key to sign with; only `ssh-keygen` reads it. Falls back to $`RELEASE_KEY`
+- `--dry-run` — Rebuild and compare, but sign and upload nothing
+- `--publish` — Also publish the release once its signature is on it. Without this it stays a draft for `paws release publish`
+
+## paws release verify
+
+Check that every file of a release, draft or published, is signed by a key you trust. Fails if anything is unsigned, changed or missing
+
+- `--tag` — Release tag, e.g. "v1.2.3". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
+- `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin` remote
+- `--key` — Public key file (`.pub`) to trust (repeatable). Without it, the `[release.signing]` keys of the paws.toml in this folder are used
 
 ## paws mcp
 
