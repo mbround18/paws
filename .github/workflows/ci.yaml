@@ -295,7 +295,7 @@ jobs:
     name: paws ci ${{ matrix.toolchain }} (${{ matrix.fixture }})
     # Pull requests only, deliberately — unlike `ci-e2e` above, which stays
     # on every trigger. These ten legs each install real dependencies from
-    # rubygems/packagist/nuget.org/hex.pm/galaxy.ansible.com at run time, so an outage at any
+    # rubygems/packagist/nuget.org/hex.pm/PyPI at run time, so an outage at any
     # one of those would block an unrelated release that has nothing to do
     # with that language. Measured before scoping this: they are *not* a
     # release-latency problem (all ten run in parallel, 0-1m each, against

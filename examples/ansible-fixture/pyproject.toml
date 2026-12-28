@@ -2,7 +2,10 @@
 name = "paws-ansible-fixture"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["ansible-core>=2.17"]
+# The full `ansible` package, not just `ansible-core`: it bundles
+# `ansible.posix`, so CI gets the collection from PyPI and a
+# galaxy.ansible.com outage can't fail this fixture.
+dependencies = ["ansible>=10"]
 
 [dependency-groups]
 # `paws ci --toolchain ansible` errors out without this pin rather than
