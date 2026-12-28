@@ -1133,7 +1133,7 @@ pub enum ReleaseCommand {
     /// Sign a draft release with your own SSH key. Run it on your machine,
     /// inside the project: it fetches the tag, rebuilds the files from it,
     /// shows which ones are the same byte for byte, and signs those once you
-    /// type yes. Needs `[release.signing]` in the tagged commit's paws.toml.
+    /// answer y. Needs `[release.signing]` in the tagged commit's paws.toml.
     Sign(ReleaseSignArgs),
     /// Check that every file of a release, draft or published, is signed by
     /// a key you trust. Fails if anything is unsigned, changed or missing.
