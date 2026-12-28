@@ -15,7 +15,7 @@
 //! forwarded. The generic `AWS_*` host variables are never read here. Inside
 //! the container the keys appear as `AWS_ACCESS_KEY_ID`/... because that is
 //! what sccache reads, and only ever as Dagger secrets
-//! (`with-secret-variable --name=AWS_... --secret=env:SCCACHE_AWS_...`), so
+//! (`with-secret-variable --name=AWS_... --secret=env://SCCACHE_AWS_...`), so
 //! they reach neither the build log nor an image layer. The bucket settings
 //! travel as plain environment variables.
 //!

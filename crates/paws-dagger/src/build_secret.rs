@@ -3,7 +3,7 @@
 //!
 //! `dagger core` cannot express this. `docker-build --secrets` mounts each
 //! secret at `/run/secrets/<secret name>`, and only `setSecret(name,
-//! plaintext)` gives a secret a name: a `--secrets=env:NAME` reference
+//! plaintext)` gives a secret a name: a `--secrets=env://NAME` reference
 //! resolves to a nameless secret, which Dagger rejects ("secret has no name
 //! and cannot be referenced from Dockerfile secret id"). Passing
 //! `set-secret --plaintext=<value>` on the command line would put the value
