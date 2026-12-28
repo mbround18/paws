@@ -53,7 +53,7 @@ RUN --mount=type=cache,target=/root/.cache/sdk-downloads \
 
 RUN cd /opt/osxcross && UNATTENDED=1 ./build.sh
 
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:5d5f3e6fc98238e89952fd649e83ae90ec55483c27e44a1c51a0dc41f3ab3f17
 
 ARG MACOS_SDK_VERSION=14.0
 

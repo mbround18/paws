@@ -22,7 +22,7 @@
 # docs/ROADMAP.md's builder-image policy — plain `rust:1-bookworm` has none
 # of espup's Xtensa toolchain, libclang, or Python.
 
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:5d5f3e6fc98238e89952fd649e83ae90ec55483c27e44a1c51a0dc41f3ab3f17
 
 ARG ESPUP_VERSION=0.19.0
 
