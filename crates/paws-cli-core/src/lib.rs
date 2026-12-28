@@ -2805,7 +2805,7 @@ fn local_repository(explicit: Option<String>, dir: &std::path::Path) -> Option<S
 }
 
 /// Refuses to sign anywhere but at a person's terminal: a key CI can use is
-/// a key anyone who gets into CI can use, and a piped "yes" read nothing.
+/// a key anyone who gets into CI can use, and a piped "y" read nothing.
 fn ensure_someone_is_signing(in_ci: bool, at_terminal: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         !in_ci,
@@ -2818,8 +2818,13 @@ fn ensure_someone_is_signing(in_ci: bool, at_terminal: bool) -> anyhow::Result<(
     Ok(())
 }
 
+/// Whether the answer to a `[y/N]` question is a yes. Enter alone is a no.
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 /// `paws release sign`: rebuilds a draft's files from the tagged commit and
-/// signs the ones that match, after a typed yes.
+/// signs the ones that match, once confirmed.
 async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
     use paws_release::signing::{
         CleanCheckout, ReleaseList, compare, fetch_trusted_commit, tag_version,
@@ -2888,11 +2893,11 @@ async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
     };
 
     let action = if publish { "Sign and publish" } else { "Sign" };
-    print!("\n{action} this? Type yes: ");
+    print!("\n{action} this? [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    anyhow::ensure!(answer.trim() == "yes", "nothing was signed");
+    anyhow::ensure!(is_yes(&answer), "nothing was signed");
 
     let list = ReleaseList::today(&repository, version, &files.same);
     let signed = checkout.sign(&key, &config, &list).await?;
@@ -4667,5 +4672,15 @@ mod tests {
         assert!(ensure_someone_is_signing(false, true).is_ok());
         assert!(ensure_someone_is_signing(true, true).is_err());
         assert!(ensure_someone_is_signing(false, false).is_err());
+    }
+
+    #[test]
+    fn only_a_clear_yes_confirms() {
+        for answer in ["y\n", "Y\n", "yes\n", " YES \r\n"] {
+            assert!(is_yes(answer), "{answer:?}");
+        }
+        for answer in ["", "\n", "n\n", "no\n", "ye\n", "yy\n", "sure\n"] {
+            assert!(!is_yes(answer), "{answer:?}");
+        }
     }
 }

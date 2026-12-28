@@ -59,8 +59,9 @@ paws release sign --tag v1.2.3 --key ~/.ssh/release --publish     # sign, then p
 ```
 
 You see the commit, who signed it, and which files match, and nothing is signed until you type
-`yes`. Without `--publish` the release stays a draft, and `paws release publish --tag v1.2.3`
-publishes it. `$RELEASE_KEY` can hold the key's path instead of `--key`.
+`y`. Pressing Enter alone signs nothing. Without `--publish` the release stays a draft, and
+`paws release publish --tag v1.2.3` publishes it. `$RELEASE_KEY` can hold the key's path instead of
+`--key`.
 
 `sign` stops without signing when:
 
