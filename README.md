@@ -36,7 +36,7 @@ provider-specific scripting.
 | `paws audit` | Run a security/compliance scanner suite and summarize the findings |
 | `paws provision` | Install multiple toolchains (Rust, Node, Python, ...) concurrently, not one at a time |
 | `paws docs` | Build workspace documentation |
-| `paws release` | Cross-compile, smoke-test, package, and publish a release binary for Linux, Windows, and macOS |
+| `paws release` | Cross-compile, smoke-test, package, and publish a release binary for Linux, Windows, and macOS; `sign` and `verify` releases with your own SSH key |
 | `paws helm` | Lint, package, and publish Helm chart(s) as a real `index.yaml` repo |
 | `paws assign` | Assign an issue or PR to its `CODEOWNERS`: PRs by the files they change, issues by the catch-all `*` rule |
 
@@ -214,6 +214,13 @@ paws semver --branch main --push --asset dist/addon.xpi --asset dist/updates.jso
 # of cutting another version. Pass every file again.
 paws release upload-assets --tag v1.0.1 --asset dist/addon.xpi --asset dist/updates.json
 
+# Sign a release before anyone can download it: stage it as a draft in CI,
+# then rebuild, compare and sign on your own machine. See
+# docs/guides/signed-releases.md for the setup.
+paws semver --branch main --push --asset dist/addon.xpi --draft
+paws release sign --tag v1.0.1 --key ~/.ssh/release --publish
+paws release verify --tag v1.0.1
+
 # On a push to main, this automatically looks up the merged PR for that
 # commit and honors its major/minor/patch label (configurable via
 # --major-label/--minor-label/--patch-label) — no need to thread
@@ -381,6 +388,9 @@ Unpinned, `paws init` installs the dagger release this paws version was tested
 with. Either way it checks the download against that release's `checksums.txt`
 and refuses to install on a mismatch. Pin `dagger` here to keep the engine fixed
 across paws upgrades.
+
+A `[release.signing]` section sets up `paws release sign`; see
+[signed releases](docs/guides/signed-releases.md).
 
 `paws docker` and `paws helm` are stack-agnostic —
 they work from a `Dockerfile`/`docker-compose.yml` or a `charts/*/Chart.yaml` layout respectively,

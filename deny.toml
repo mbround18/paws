@@ -47,4 +47,6 @@ deny = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Our own shared crates, always pinned to a release tag.
+allow-git = ["https://github.com/mbround18/mbround18-shared"]
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

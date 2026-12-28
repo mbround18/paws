@@ -127,3 +127,7 @@ rmcp = { version = "3.17", features = ["server", "transport-io", "macros"] }
 gag = "1"
 async-trait = "0.1"
 chrono = "0.4"
+# Checks release signatures (`paws release sign`/`verify`); signing itself is
+# always `ssh-keygen` on the developer's machine.
+mbr-release-signing = { git = "https://github.com/mbround18/mbround18-shared", tag = "v0.6.5" }
+tempfile = "3"

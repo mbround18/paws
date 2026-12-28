@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
+pub mod signing;
+
 /// A build target: which `./builders/<dir>` Dockerfile builds it, and how to
 /// smoke-test the resulting binary. `smoke: None` means "build/link-verified
 /// only" — no execution environment for this target's binaries is available
@@ -1270,17 +1272,31 @@ impl GitHubReleaseClient {
     }
 
     /// Publishes the release for an existing `tag` with `assets` on it,
-    /// never showing it without them: stages a draft (reusing one a failed
-    /// run left behind), uploads every asset, checks they all arrived, and
-    /// only then publishes. An error at any step leaves the draft
-    /// unpublished, so calling this again resumes. A tag whose release is
-    /// already published is an error.
+    /// never showing it without them: stages it with
+    /// [`stage_with_assets`](Self::stage_with_assets) and only then
+    /// publishes. An error at any step leaves the draft unpublished, so
+    /// calling this again resumes.
     pub async fn publish_with_assets(
         &self,
         tag: &str,
         title: &str,
         assets: &[ReleaseAsset],
     ) -> Result<u64> {
+        let staged = self.stage_with_assets(tag, title, assets).await?;
+        self.publish_release_id(staged.release_id, tag, Some(&staged))
+            .await?;
+        Ok(staged.release_id)
+    }
+
+    /// Puts `assets` on a draft release for an existing `tag` (reusing one a
+    /// failed run left behind), checks they all arrived, and leaves it a
+    /// draft. A tag whose release is already published is an error.
+    pub async fn stage_with_assets(
+        &self,
+        tag: &str,
+        title: &str,
+        assets: &[ReleaseAsset],
+    ) -> Result<ReleaseManifest> {
         let id = self
             .get_or_create_release_as(tag, title, false, true)
             .await?;
@@ -1305,8 +1321,7 @@ impl GitHubReleaseClient {
                 missing.join(", ")
             );
         }
-        self.publish_release_id(id, tag, Some(&staged)).await?;
-        Ok(id)
+        Ok(staged)
     }
 
     /// Flips draft release `id` to published and confirms it by re-reading.
@@ -1859,6 +1874,44 @@ pub fn implicit_upload_warning(in_actions: bool) -> String {
     out
 }
 
+/// Serves one canned JSON response per entry in `responses`, in order,
+/// on freshly-accepted connections (each response closes the
+/// connection so a keep-alive-capable client like `reqwest` can't
+/// accidentally reuse a socket across two different fixture replies).
+/// Returns every request's raw head+body text, in the order received,
+/// for the caller to assert against.
+#[cfg(test)]
+async fn serve_fixture_responses(
+    listener: tokio::net::TcpListener,
+    responses: Vec<serde_json::Value>,
+) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut requests = Vec::new();
+    for body in responses {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = socket.read(&mut buf).await.unwrap();
+        requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+
+        let payload = body.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.ok();
+    }
+    requests
+}
+
+/// A client that talks to `addr` instead of GitHub.
+#[cfg(test)]
+fn client_for(addr: std::net::SocketAddr) -> GitHubReleaseClient {
+    GitHubReleaseClient::new("octo".to_string(), "repo".to_string(), "t".to_string())
+        .with_base_url_for_tests(format!("http://{addr}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,36 +2255,6 @@ mod tests {
         tokio::fs::remove_dir_all(&dir).await.ok();
     }
 
-    /// Serves one canned JSON response per entry in `responses`, in order,
-    /// on freshly-accepted connections (each response closes the
-    /// connection so a keep-alive-capable client like `reqwest` can't
-    /// accidentally reuse a socket across two different fixture replies).
-    /// Returns every request's raw head+body text, in the order received,
-    /// for the caller to assert against.
-    async fn serve_fixture_responses(
-        listener: tokio::net::TcpListener,
-        responses: Vec<serde_json::Value>,
-    ) -> Vec<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut requests = Vec::new();
-        for body in responses {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 8192];
-            let n = socket.read(&mut buf).await.unwrap();
-            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-
-            let payload = body.to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-                payload.len(),
-                payload
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.ok();
-        }
-        requests
-    }
-
     // --- release create-race (v0.0.1-prerelease.40) --------------------------
 
     fn releases_matching_tag(body: &serde_json::Value, tag: &str) -> Vec<u64> {
@@ -2446,11 +2469,6 @@ mod tests {
     }
 
     // --- draft releases (immutable-release support) ---------------------------
-
-    fn client_for(addr: std::net::SocketAddr) -> GitHubReleaseClient {
-        GitHubReleaseClient::new("octo".to_string(), "repo".to_string(), "t".to_string())
-            .with_base_url_for_tests(format!("http://{addr}"))
-    }
 
     /// Drafts only show up in the listing, so the listing parse has to keep
     /// them and carry the flag; a release with no `draft` field is published.
@@ -2743,6 +2761,38 @@ mod tests {
         ] {
             assert_eq!(asset_content_type(Path::new(file)), expected, "for {file}");
         }
+    }
+
+    /// `--draft`: the files are up and checked, and nothing publishes them.
+    #[tokio::test]
+    async fn staged_assets_stay_on_a_draft() {
+        let dir = asset_dir("asset-stage");
+        let assets = check_release_assets(&[write_asset(&dir, "app.zip", "zip")]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ours = serde_json::json!([{"id": 40, "tag_name": "v1.0.0", "draft": true}]);
+        let server = tokio::spawn(serve_fixture_responses(
+            listener,
+            vec![
+                serde_json::json!([]),
+                serde_json::json!({"id": 40}),
+                ours.clone(),
+                ours.clone(),
+                ours,
+                serde_json::json!([]),
+                serde_json::json!({}),
+                serde_json::json!([{"name": "app.zip", "digest": "sha256:aa"}]),
+            ],
+        ));
+
+        let staged = client_for(addr)
+            .stage_with_assets("v1.0.0", "Release v1.0.0", &assets)
+            .await
+            .unwrap();
+        assert_eq!(staged.release_id, 40);
+        let requests = server.await.unwrap();
+        assert!(!requests.iter().any(|request| request.starts_with("PATCH")));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The point of the feature: draft, upload, check, and only then publish.

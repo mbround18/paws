@@ -1722,6 +1722,7 @@ pub async fn run_semver(args: SemverArgs) -> anyhow::Result<()> {
         pr,
         push,
         asset,
+        draft,
         tagger_name,
         tagger_email,
     } = args;
@@ -1798,24 +1799,56 @@ pub async fn run_semver(args: SemverArgs) -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("failed to push tag {version}"))?;
             let client = GitHubReleaseClient::new(ctx.owner, ctx.repo, ctx.token);
-            client
-                .publish_with_assets(&version, &semver_release_title(&version), &assets)
-                .await
-                .with_context(|| {
-                    format!(
-                        "tag {version} was pushed, but its release was not completed; finish it \
-                         with `paws release upload-assets --tag {version}` and the same --asset \
-                         flags"
-                    )
-                })?;
-            eprintln!(
-                "pushed tag {version} and published its release with {} asset(s)",
-                assets.len()
-            );
+            release_pushed_tag(&client, &version, &assets, draft).await?;
         }
     }
 
     Ok(())
+}
+
+/// [`finish_release`] for a tag `paws semver` just pushed, saying how to pick
+/// up from there if it fails.
+async fn release_pushed_tag(
+    client: &GitHubReleaseClient,
+    version: &str,
+    assets: &[paws_release::ReleaseAsset],
+    draft: bool,
+) -> anyhow::Result<()> {
+    let (flag, done) = if draft {
+        ("--draft ", "drafted")
+    } else {
+        ("", "published")
+    };
+    finish_release(client, version, assets, draft)
+        .await
+        .with_context(|| {
+            format!(
+                "tag {version} was pushed, but its release was not completed; finish it with \
+                 `paws release upload-assets {flag}--tag {version}` and the same --asset flags"
+            )
+        })?;
+    eprintln!(
+        "pushed tag {version} and {done} its release with {} asset(s)",
+        assets.len()
+    );
+    Ok(())
+}
+
+/// Uploads `assets` to the tag's draft release and, unless it should stay a
+/// `draft`, publishes it. Returns the release id.
+async fn finish_release(
+    client: &GitHubReleaseClient,
+    tag: &str,
+    assets: &[paws_release::ReleaseAsset],
+    draft: bool,
+) -> anyhow::Result<u64> {
+    let title = semver_release_title(tag);
+    if draft {
+        let staged = client.stage_with_assets(tag, &title, assets).await?;
+        Ok(staged.release_id)
+    } else {
+        client.publish_with_assets(tag, &title, assets).await
+    }
 }
 
 /// The title `paws semver --push` gives a release.
@@ -2531,6 +2564,8 @@ pub async fn run_release(args: ReleaseArgs) -> anyhow::Result<()> {
         Some(ReleaseCommand::UploadAssets(upload)) => {
             return run_release_upload_assets(upload).await;
         }
+        Some(ReleaseCommand::Sign(sign)) => return run_release_sign(sign).await,
+        Some(ReleaseCommand::Verify(verify)) => return run_release_verify(verify).await,
         None => {}
     }
 
@@ -2731,11 +2766,10 @@ async fn run_release_upload_assets(args: ReleaseUploadAssetsArgs) -> anyhow::Res
         client.tag_exists(&tag).await?,
         "{repository} has no tag {tag}; push the tag first"
     );
-    let id = client
-        .publish_with_assets(&tag, &semver_release_title(&tag), &assets)
-        .await?;
+    let id = finish_release(&client, &tag, &assets, args.draft).await?;
     println!(
-        "release: published release {id} for {repository}@{tag} with {} asset(s)",
+        "release: {} release {id} for {repository}@{tag} with {} asset(s)",
+        if args.draft { "drafted" } else { "published" },
         assets.len()
     );
     Ok(())
@@ -2760,6 +2794,150 @@ async fn run_release_publish(args: ReleasePublishArgs) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// `--repository`, `$GITHUB_REPOSITORY`, or the `origin` remote of `dir`.
+fn local_repository(explicit: Option<String>, dir: &std::path::Path) -> Option<String> {
+    explicit
+        .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
+        .or_else(|| paws_environment::origin_repository(dir))
+}
+
+/// Refuses to sign anywhere but at a person's terminal: a key CI can use is
+/// a key anyone who gets into CI can use, and a piped "yes" read nothing.
+fn ensure_someone_is_signing(in_ci: bool, at_terminal: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !in_ci,
+        "releases are signed on your own machine, not in CI; only --dry-run works here"
+    );
+    anyhow::ensure!(
+        at_terminal,
+        "signing asks you to confirm, so it needs a terminal; use --dry-run to only compare"
+    );
+    Ok(())
+}
+
+/// `paws release sign`: rebuilds a draft's files from the tagged commit and
+/// signs the ones that match, after a typed yes.
+async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
+    use paws_release::signing::{
+        CleanCheckout, ReleaseList, compare, fetch_trusted_commit, tag_version,
+    };
+    use std::io::{IsTerminal as _, Write as _};
+
+    let ReleaseSignArgs {
+        tag,
+        repository,
+        key,
+        dry_run,
+        publish,
+    } = args;
+    // Everything that can fail cheaply does so before the rebuild.
+    let key = if dry_run {
+        None
+    } else {
+        let in_ci =
+            std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some();
+        ensure_someone_is_signing(in_ci, std::io::stdin().is_terminal())?;
+        let key = key
+            .or_else(|| std::env::var_os("RELEASE_KEY").map(Into::into))
+            .context("name the SSH key to sign with: --key <path>, or $RELEASE_KEY")?;
+        anyhow::ensure!(key.is_file(), "there is no key at {}", key.display());
+        Some(key)
+    };
+
+    let dir = std::env::current_dir()?;
+    let origin = paws_environment::origin_repository(&dir)
+        .context("run this inside the project's checkout; it has no usable origin remote")?;
+    let repository = local_repository(repository, &dir).unwrap_or_else(|| origin.clone());
+    anyhow::ensure!(
+        repository.eq_ignore_ascii_case(&origin),
+        "this checkout's origin is {origin}, not {repository}"
+    );
+    let (client, _repository) = release_client(Some(repository)).await?;
+    let repository = client.full_name().await?;
+    let draft = client.draft_to_sign(&tag).await?;
+
+    let commit = fetch_trusted_commit(&dir, &tag).await?;
+    let checkout = CleanCheckout::of(&dir, &commit).await?;
+    let config = checkout.signing_config()?;
+    println!(
+        "release: rebuilding {repository}@{tag} with `{}`...",
+        config.build
+    );
+    let version = tag_version(&tag);
+    let rebuilt = checkout.rebuild(&config, version).await?;
+    let files = compare(&draft, &rebuilt, &config.required)?;
+
+    println!("\n{repository}@{tag}");
+    println!("commit {}, signed by {}", commit.id, commit.signer);
+    println!("\nSame as the source, will be signed:");
+    for (name, digest) in &files.same {
+        println!("  {name}  {digest}");
+    }
+    if !files.different.is_empty() {
+        println!("\nNot what the source builds, left out (`paws release verify` will fail):");
+        for name in &files.different {
+            println!("  {name}");
+        }
+    }
+    let Some(key) = key else {
+        println!("\nDry run: nothing was signed.");
+        return Ok(());
+    };
+
+    let action = if publish { "Sign and publish" } else { "Sign" };
+    print!("\n{action} this? Type yes: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "yes", "nothing was signed");
+
+    let list = ReleaseList::today(&repository, version, &files.same);
+    let signed = checkout.sign(&key, &config, &list).await?;
+    let manifest = client.attach_signature(&tag, &draft, &signed).await?;
+    if publish {
+        client.publish_draft_release(&tag, Some(&manifest)).await?;
+        println!("release: signed and published {repository}@{tag}");
+    } else {
+        println!(
+            "release: signed {repository}@{tag}; it is still a draft. Publish it with `paws \
+             release publish --repository {repository} --tag {tag}`"
+        );
+    }
+    Ok(())
+}
+
+/// `paws release verify`: checks every file of a release against its signed
+/// list.
+async fn run_release_verify(args: ReleaseVerifyArgs) -> anyhow::Result<()> {
+    let tag = release_tag(args.tag)?;
+    let dir = std::env::current_dir()?;
+    let keys = if args.key.is_empty() {
+        paws_release::signing::signing_config(&dir)
+            .context("no --key was given")?
+            .keys
+    } else {
+        args.key
+            .iter()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .map(|line| line.trim().to_string())
+                    .with_context(|| format!("failed to read {}", path.display()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let (client, _repository) = release_client(local_repository(args.repository, &dir)).await?;
+    let repository = client.full_name().await?;
+    let release = client
+        .verify_signed_release(&tag, &repository, &keys)
+        .await?;
+    println!(
+        "release: {repository}@{tag} is signed ({}), and all {} file(s) match",
+        release.date,
+        release.files.len()
+    );
     Ok(())
 }
 
@@ -4482,5 +4660,12 @@ mod tests {
             Some(Ecosystem::Rust)
         );
         assert_eq!(Ecosystem::for_toolchain(Toolchain::Ruby), None);
+    }
+
+    #[test]
+    fn signing_needs_a_person_at_a_terminal() {
+        assert!(ensure_someone_is_signing(false, true).is_ok());
+        assert!(ensure_someone_is_signing(true, true).is_err());
+        assert!(ensure_someone_is_signing(false, false).is_err());
     }
 }
