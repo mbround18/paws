@@ -275,6 +275,33 @@ pub async fn resolve_github_token(owner: &str, repo: &str) -> Result<String> {
         )
 }
 
+/// `owner/repo` from a git remote URL: `git@host:owner/repo.git`,
+/// `https://host/owner/repo`, `ssh://git@host/owner/repo.git`.
+pub fn repository_from_remote(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let parts: Vec<&str> = trimmed.split(['/', ':']).collect();
+    let [.., host, owner, repo] = parts.as_slice() else {
+        return None;
+    };
+    (!host.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
+}
+
+/// `root`'s `origin` remote as `owner/repo`. Reads config only; runs no
+/// hooks.
+pub fn origin_repository(root: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["config", "--get", "remote.origin.url"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    repository_from_remote(&String::from_utf8_lossy(&output.stdout))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     GitHub,
@@ -799,5 +826,23 @@ mod output_tests {
             assert!(!write_outputs(&[("k", "v")]).unwrap());
         }
         assert!(!write_outputs(&[]).unwrap());
+    }
+
+    #[test]
+    fn remote_urls_parse_to_owner_repo() {
+        for url in [
+            "git@github.com:octo/widgets.git",
+            "https://github.com/octo/widgets",
+            "https://github.com/octo/widgets.git/",
+            "ssh://git@github.com/octo/widgets.git\n",
+        ] {
+            assert_eq!(
+                repository_from_remote(url).as_deref(),
+                Some("octo/widgets"),
+                "{url}"
+            );
+        }
+        assert_eq!(repository_from_remote("widgets"), None);
+        assert_eq!(repository_from_remote(""), None);
     }
 }
