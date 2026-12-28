@@ -4,7 +4,7 @@
 # (cross, via a Debian cross-gcc). Built through Dagger, not `docker build`
 # directly — see builders/README.md.
 
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:5d5f3e6fc98238e89952fd649e83ae90ec55483c27e44a1c51a0dc41f3ab3f17
 
 # `docker-clean` (in every Debian/Ubuntu base image) deletes the .deb archives
 # after each apt run, which would leave the cache mount below permanently

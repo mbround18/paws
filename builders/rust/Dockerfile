@@ -11,7 +11,7 @@
 # (crates/paws-rust's `dagger_pipeline_args` only swaps to this image's `docker-build` chain when
 # `coverage` is true; see specs/004-rust-coverage/research.md R2).
 
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:5d5f3e6fc98238e89952fd649e83ae90ec55483c27e44a1c51a0dc41f3ab3f17
 
 # Pick up the base image's OS security fixes (security review S-10). The
 # FROM digest pin means this re-runs whenever Renovate moves that digest.
