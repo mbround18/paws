@@ -84,6 +84,10 @@ pub struct SigningConfig {
     /// Files that must match their rebuilt copy, or nothing is signed.
     #[serde(default)]
     pub required: Vec<String>,
+    /// Release files `build` can't reproduce, such as one a store signs.
+    /// `paws release verify` names them instead of failing over them.
+    #[serde(default)]
+    pub unsigned: Vec<String>,
     /// The public keys (`.pub` lines) a release may be signed with.
     pub keys: Vec<String>,
 }
@@ -243,6 +247,7 @@ changelog_path = "docs/CHANGELOG.md"
         let signing = parsed.release.signing.unwrap();
         assert_eq!(signing.output, "dist");
         assert_eq!(signing.required, Vec::<String>::new());
+        assert_eq!(signing.unsigned, Vec::<String>::new());
 
         assert_eq!(
             toml::from_str::<PawsConfig>("").unwrap().release.signing,

@@ -2827,7 +2827,7 @@ fn is_yes(answer: &str) -> bool {
 /// signs the ones that match, once confirmed.
 async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
     use paws_release::signing::{
-        CleanCheckout, ReleaseList, compare, fetch_trusted_commit, tag_version,
+        CleanCheckout, ReleaseList, compare, fetch_trusted_commit, names_asset, tag_version,
     };
     use std::io::{IsTerminal as _, Write as _};
 
@@ -2881,10 +2881,22 @@ async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
     for (name, digest) in &files.same {
         println!("  {name}  {digest}");
     }
-    if !files.different.is_empty() {
-        println!("\nNot what the source builds, left out (`paws release verify` will fail):");
-        for name in &files.different {
-            println!("  {name}");
+    let (expected, unexpected): (Vec<_>, Vec<_>) = files
+        .different
+        .iter()
+        .partition(|name| names_asset(&config.unsigned, name));
+    for (title, names) in [
+        ("Left out, as paws.toml says to expect", expected),
+        (
+            "Not what the source builds, left out (`paws release verify` will fail)",
+            unexpected,
+        ),
+    ] {
+        if !names.is_empty() {
+            println!("\n{title}:");
+            for name in names {
+                println!("  {name}");
+            }
         }
     }
     let Some(key) = key else {
@@ -2919,10 +2931,11 @@ async fn run_release_sign(args: ReleaseSignArgs) -> anyhow::Result<()> {
 async fn run_release_verify(args: ReleaseVerifyArgs) -> anyhow::Result<()> {
     let tag = release_tag(args.tag)?;
     let dir = std::env::current_dir()?;
+    let mut may_be_unsigned = args.unsigned;
     let keys = if args.key.is_empty() {
-        paws_release::signing::signing_config(&dir)
-            .context("no --key was given")?
-            .keys
+        let config = paws_release::signing::signing_config(&dir).context("no --key was given")?;
+        may_be_unsigned.extend(config.unsigned);
+        config.keys
     } else {
         args.key
             .iter()
@@ -2935,14 +2948,20 @@ async fn run_release_verify(args: ReleaseVerifyArgs) -> anyhow::Result<()> {
     };
     let (client, _repository) = release_client(local_repository(args.repository, &dir)).await?;
     let repository = client.full_name().await?;
-    let release = client
-        .verify_signed_release(&tag, &repository, &keys)
+    let verified = client
+        .verify_signed_release(&tag, &repository, &keys, &may_be_unsigned)
         .await?;
     println!(
-        "release: {repository}@{tag} is signed ({}), and all {} file(s) match",
-        release.date,
-        release.files.len()
+        "release: {repository}@{tag} is signed ({}), and all {} signed file(s) match",
+        verified.release.date,
+        verified.release.files.len()
     );
+    if !verified.unsigned.is_empty() {
+        println!(
+            "release: not signed, as expected, so not checked: {}",
+            verified.unsigned.join(", ")
+        );
+    }
     Ok(())
 }
 

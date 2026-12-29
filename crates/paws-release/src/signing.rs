@@ -277,7 +277,28 @@ pub fn signing_config(dir: &Path) -> Result<SigningConfig> {
         !config.keys.is_empty(),
         "[release.signing] names no keys, so no signature could ever be trusted"
     );
+    if let Some(name) = config
+        .required
+        .iter()
+        .find(|name| names_asset(&config.unsigned, &github_asset_name(name)))
+    {
+        anyhow::bail!("[release.signing] lists {name} as both required and unsigned");
+    }
     Ok(config)
+}
+
+/// Whether `names` has the asset GitHub calls `asset`.
+pub fn names_asset(names: &[String], asset: &str) -> bool {
+    names.iter().any(|name| github_asset_name(name) == asset)
+}
+
+/// A release that passed [`GitHubReleaseClient::verify_signed_release`].
+#[derive(Debug, Clone)]
+pub struct VerifiedRelease {
+    /// The signed list. Every file on it was checked.
+    pub release: Release,
+    /// Files nothing vouches for, all of them expected.
+    pub unsigned: Vec<String>,
 }
 
 /// What goes into `release.json`.
@@ -466,13 +487,16 @@ impl GitHubReleaseClient {
 
     /// Downloads every file of the tag's release, draft or not, and checks
     /// all of them against its signed list. Anything unsigned, changed or
-    /// missing is an error naming each problem.
+    /// missing is an error naming each problem, except that the files named
+    /// in `may_be_unsigned` are returned when the list doesn't have them. One
+    /// the list does have is checked like any other.
     pub async fn verify_signed_release(
         &self,
         tag: &str,
         repo: &str,
         keys: &[String],
-    ) -> Result<Release> {
+        may_be_unsigned: &[String],
+    ) -> Result<VerifiedRelease> {
         let releases = self.release_refs_for_tag(tag).await?;
         let (PublishTarget::Draft(id) | PublishTarget::AlreadyPublished(id)) =
             select_release_to_publish(&releases, tag)?;
@@ -497,7 +521,12 @@ impl GitHubReleaseClient {
             })?;
 
         let mut actual = BTreeMap::new();
+        let mut unsigned = Vec::new();
         for (name, asset_id) in ids {
+            if !release.files.contains_key(&name) && names_asset(may_be_unsigned, &name) {
+                unsigned.push(name);
+                continue;
+            }
             let data = self.download_asset(asset_id, &name).await?;
             actual.insert(name, sha256(&data));
         }
@@ -507,7 +536,7 @@ impl GitHubReleaseClient {
             "{repo}@{tag} does not match its signature: {}",
             problems.join("; ")
         );
-        Ok(release)
+        Ok(VerifiedRelease { release, unsigned })
     }
 
     /// An asset's bytes. Works on drafts, which have no public download URL.
@@ -821,7 +850,12 @@ mod tests {
 
     /// Checks a release of `tag` holding `assets` plus a list signed for
     /// version 1.0.0 of `app` = "app".
-    async fn verify(tag: &str, assets: Assets<'_>, signed: bool) -> Result<Release> {
+    async fn verify(
+        tag: &str,
+        assets: Assets<'_>,
+        signed: bool,
+        may_be_unsigned: &[&str],
+    ) -> Result<VerifiedRelease> {
         let root = tempfile::tempdir()?;
         let (key, public) = make_key(root.path(), "key");
         let list_path = root.path().join(LIST);
@@ -846,7 +880,15 @@ mod tests {
         let (listener, client) = listen().await;
         let server = tokio::spawn(serve(listener, release_routes(tag, true, &all), usize::MAX));
         let result = client
-            .verify_signed_release(tag, "owner/repo", &[public])
+            .verify_signed_release(
+                tag,
+                "owner/repo",
+                &[public],
+                &may_be_unsigned
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
             .await;
         server.abort();
         result
@@ -854,8 +896,11 @@ mod tests {
 
     #[tokio::test]
     async fn verify_passes_only_when_every_file_is_the_signed_one() {
-        let release = verify("v1.0.0", &[("app", b"app")], true).await.unwrap();
-        assert_eq!(release.version, "1.0.0");
+        let verified = verify("v1.0.0", &[("app", b"app")], true, &[])
+            .await
+            .unwrap();
+        assert_eq!(verified.release.version, "1.0.0");
+        assert_eq!(verified.unsigned, Vec::<String>::new());
 
         let cases: [(&str, Assets<'_>, bool, &str); 5] = [
             ("v1.0.0", &[("app", b"app")], false, "is not signed"),
@@ -875,9 +920,57 @@ mod tests {
             ),
         ];
         for (tag, assets, signed, expected) in cases {
-            let error = verify(tag, assets, signed).await.unwrap_err().to_string();
+            let error = verify(tag, assets, signed, &[])
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(expected), "{expected}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_named_files_may_be_unsigned() {
+        // GitHub stores "my ext.xpi" as "my.ext.xpi". "gone" isn't there at all.
+        let allowed = ["my ext.xpi", "gone"];
+        let release: Assets<'_> = &[("app", b"app"), ("my.ext.xpi", b"x")];
+        let verified = verify("v1.0.0", release, true, &allowed).await.unwrap();
+        assert_eq!(verified.unsigned, ["my.ext.xpi"]);
+
+        let cases: [(Assets<'_>, bool, &[&str], &str); 4] = [
+            (
+                &[("app", b"app"), ("my.ext.xpi", b"x"), ("new", b"x")],
+                true,
+                &allowed,
+                "new is not signed",
+            ),
+            // Naming a file doesn't switch off the check of a signed one.
+            (&[("app", b"bad")], true, &["app"], "app is not the file"),
+            (&[], true, &["app"], "app was signed but is missing"),
+            (&[("app", b"app")], false, &["app"], "is not signed"),
+        ];
+        for (assets, signed, allowed, expected) in cases {
+            let error = verify("v1.0.0", assets, signed, allowed)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_not_both_required_and_unsigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |unsigned: &str| {
+            let config = format!(
+                "[release.signing]\nbuild = \"make\"\noutput = \"out\"\nkeys = [\"k\"]\n\
+                 required = [\"my app\"]\nunsigned = [\"{unsigned}\"]\n"
+            );
+            std::fs::write(dir.path().join("paws.toml"), config).unwrap();
+            signing_config(dir.path())
+        };
+        assert_eq!(load("ext.xpi").unwrap().unsigned, ["ext.xpi"]);
+        let error = load("my.app").unwrap_err().to_string();
+        assert!(error.contains("both required and unsigned"), "{error}");
     }
 
     #[tokio::test]
