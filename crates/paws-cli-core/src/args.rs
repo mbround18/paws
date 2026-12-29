@@ -1176,6 +1176,11 @@ pub struct ReleaseVerifyArgs {
     /// `[release.signing]` keys of the paws.toml in this folder are used.
     #[arg(long, value_name = "PATH")]
     pub key: Vec<std::path::PathBuf>,
+    /// Release file that is expected to be unsigned (repeatable). It is named
+    /// in the output instead of failing the check. Without `--key`, the
+    /// `[release.signing]` `unsigned` files are added to these.
+    #[arg(long, value_name = "NAME")]
+    pub unsigned: Vec<String>,
 }
 
 #[derive(Debug, Clone, clap::Args)]

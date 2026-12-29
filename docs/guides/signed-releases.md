@@ -35,6 +35,10 @@ keys = ["ssh-ed25519 AAAA... release"]   # the line in ~/.ssh/release.pub
 - `build` runs with `sh` in a clean checkout of the tag. It sees only `PATH`, `HOME`, `LANG`, the
   XDG data and cache folders, `CI=1` and `VERSION` (without the `v`), so no tokens.
 - `output` must not be committed to the repository.
+- `unsigned` (optional) names release files the build can't reproduce, for example
+  `unsigned = ["extension.xpi", "updates.json"]` for an extension Mozilla signs and the file that
+  holds its hash. A file can't be both `required` and `unsigned`. Versions up to
+  v0.0.1-prerelease.65 reject this setting.
 - The build has to be reproducible. Zip files usually need fixed file times and a fixed file
   order; a compiler needs the same version on both sides.
 - paws versions without this feature reject a `paws.toml` that has this section. Update paws in
@@ -79,7 +83,7 @@ It needs the tag's commit to be signed by a key you know:
 - **SSH:** the signer is in your `gpg.ssh.allowedSignersFile`.
 
 Files that don't match and aren't `required` are left out of the signature. `sign` names them, and
-`verify` fails for that release.
+`verify` fails for that release unless they are listed in `unsigned`.
 
 ## Check a release
 
@@ -91,6 +95,10 @@ paws release verify --repository you/app --tag v1.2.3 --key release.pub
 It downloads every file, on a draft or a published release, and fails if anything is unsigned,
 changed or missing, or if the signature is for another repository or version. Get the public key
 from somewhere other than the release itself.
+
+Files listed in `unsigned`, or given as `--unsigned <name>`, may be unsigned. `verify` names them
+without checking them, so **nothing vouches for what is in them**. If such a file was signed after
+all, it is checked like the rest. With `--key`, paws.toml is not read, so only `--unsigned` counts.
 
 A program can do the same check before it installs an update, with the
 [`mbr-release-signing`](https://github.com/mbround18/mbround18-shared/blob/main/docs/guides/release-signing.md)
