@@ -57,10 +57,13 @@ paws release upload-assets --tag v1.2.3 --asset dist/release/app.zip --draft
 Run this in your checkout of the project:
 
 ```sh
-export GITHUB_TOKEN=$(gh auth token)
 paws release sign --tag v1.2.3 --dry-run                          # only rebuild and compare
 paws release sign --tag v1.2.3 --key ~/.ssh/release --publish     # sign, then publish
 ```
+
+paws uses your `gh auth login` when neither `$GITHUB_TOKEN` nor `$GH_TOKEN` is set. It does this only
+for commands you run yourself, never in CI or from `paws mcp serve`. Up to v0.0.1-prerelease.66, run
+`export GITHUB_TOKEN=$(gh auth token)` first.
 
 You see the commit, who signed it, and which files match, and nothing is signed until you type
 `y`. Pressing Enter alone signs nothing. Without `--publish` the release stays a draft, and

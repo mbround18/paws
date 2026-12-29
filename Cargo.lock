@@ -1419,6 +1419,7 @@ dependencies = [
  "anyhow",
  "clap",
  "paws-cli-core",
+ "paws-environment",
  "paws-mcp",
  "tokio",
 ]
