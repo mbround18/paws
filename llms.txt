@@ -214,6 +214,7 @@ Check that every file of a release, draft or published, is signed by a key you t
 - `--tag` — Release tag, e.g. "v1.2.3". Falls back to $`GITHUB_REF_NAME` only when $`GITHUB_REF` is a tag (`refs/tags/...`)
 - `--repository` — "owner/repo". Falls back to $`GITHUB_REPOSITORY`, then to the `origin` remote
 - `--key` — Public key file (`.pub`) to trust (repeatable). Without it, the `[release.signing]` keys of the paws.toml in this folder are used
+- `--unsigned` — Release file that is expected to be unsigned (repeatable). It is named in the output instead of failing the check. Without `--key`, the `[release.signing]` `unsigned` files are added to these
 
 ## paws mcp
 
