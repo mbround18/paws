@@ -13,5 +13,8 @@ async fn main() -> anyhow::Result<()> {
         return paws_mcp::serve(args).await;
     }
 
+    // After the MCP server has gone its own way: only a person's own command
+    // may use their `gh` login.
+    paws_environment::allow_gh_cli_login();
     paws_cli_core::execute(cli.command).await
 }

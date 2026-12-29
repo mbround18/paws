@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 paws-cli-core = { path = "../paws-cli-core" }
 paws-mcp = { path = "../paws-mcp" }
+paws-environment = { path = "../paws-environment" }
 clap.workspace = true
 anyhow.workspace = true
 tokio.workspace = true

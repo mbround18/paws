@@ -2,7 +2,8 @@
 
 `paws mcp serve` gives an AI agent the same tools as the `paws` CLI. Some of them publish or
 change things outside your checkout, using whatever credentials the server inherited
-(`GITHUB_TOKEN`, `GH_APP_*`, registry tokens). Text the agent reads, such as a README, an issue
+(`GITHUB_TOKEN`, `GH_APP_*`, registry tokens). It never uses your `gh` login, which the CLI falls
+back to. Text the agent reads, such as a README, an issue
 or tool output, can try to steer it into calling them. Choose how much the server may publish when
 you start it.
 

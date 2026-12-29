@@ -7,6 +7,8 @@
 //! added later as another `detect`/`push_tag` branch, without changing any
 //! call site that already holds a [`CiContext`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result, bail};
 
 /// Credentials for a GitHub App, used to mint a short-lived installation
@@ -238,6 +240,58 @@ fn installation_token_request_body(
     body
 }
 
+/// Whether [`resolve_github_token`] may ask the `gh` CLI for its login.
+static GH_CLI_LOGIN_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Lets [`resolve_github_token`] fall back to `gh auth token` for the rest
+/// of this process. Off by default, and only the `paws` command line turns
+/// it on: the MCP server must not pick up a personal login it wasn't given.
+pub fn allow_gh_cli_login() {
+    GH_CLI_LOGIN_ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// The first of `$GITHUB_TOKEN`, `$GH_TOKEN` and `gh_login` that isn't
+/// blank. `gh_login` is not asked in CI, where a missing token is a
+/// misconfigured workflow.
+fn plain_github_token(
+    env: impl Fn(&str) -> Option<String>,
+    gh_login: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    set("GITHUB_TOKEN").or_else(|| set("GH_TOKEN")).or_else(|| {
+        if set("CI").is_some() || set("GITHUB_ACTIONS").is_some() {
+            return None;
+        }
+        gh_login()
+    })
+}
+
+/// The token `command` prints, or `None` if it can't run, fails or prints
+/// nothing.
+fn token_from_command(command: &mut std::process::Command) -> Option<String> {
+    let output = command.stdin(std::process::Stdio::null()).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+/// The `gh` CLI's login for github.com, the only host paws calls.
+fn gh_cli_login() -> Option<String> {
+    if !GH_CLI_LOGIN_ALLOWED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let token = token_from_command(std::process::Command::new("gh").args([
+        "auth",
+        "token",
+        "--hostname",
+        "github.com",
+    ]))?;
+    eprintln!("github: no $GITHUB_TOKEN set; using your `gh` login");
+    Some(token)
+}
+
 /// Resolves a GitHub token for `owner/repo`: mints a fresh GitHub App
 /// installation token when `$GH_APP_CLIENT_ID` and a private key
 /// (`$GH_APP_PRIVATE_KEY` or `$GH_APP_PRIVATE_KEY_FILE`) are both present,
@@ -245,7 +299,8 @@ fn installation_token_request_body(
 /// every call site used to read directly. Incomplete App credentials (a
 /// client ID with no private key) fall back too, rather than half-attempting
 /// App auth — a partially-configured App shouldn't shadow a working
-/// `GITHUB_TOKEN`.
+/// `GITHUB_TOKEN`. With neither, a process that called
+/// [`allow_gh_cli_login`] uses the `gh` CLI's login, outside CI.
 pub async fn resolve_github_token(owner: &str, repo: &str) -> Result<String> {
     if let Ok(client_id) = std::env::var("GH_APP_CLIENT_ID") {
         let private_key_pem = if let Ok(pem) = std::env::var("GH_APP_PRIVATE_KEY") {
@@ -267,12 +322,11 @@ pub async fn resolve_github_token(owner: &str, repo: &str) -> Result<String> {
         }
     }
 
-    std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GH_TOKEN"))
-        .context(
-            "GITHUB_TOKEN (or GH_TOKEN) must be set — or $GH_APP_CLIENT_ID plus \
-             $GH_APP_PRIVATE_KEY/$GH_APP_PRIVATE_KEY_FILE for GitHub App auth",
-        )
+    plain_github_token(|name| std::env::var(name).ok(), gh_cli_login).context(
+        "GITHUB_TOKEN (or GH_TOKEN) must be set — or $GH_APP_CLIENT_ID plus \
+         $GH_APP_PRIVATE_KEY/$GH_APP_PRIVATE_KEY_FILE for GitHub App auth. On your own \
+         machine, the `paws` command also uses your `gh auth login`",
+    )
 }
 
 /// `owner/repo` from a git remote URL: `git@host:owner/repo.git`,
@@ -627,6 +681,57 @@ nyLOmeNH7f0X0tWR6B87/0i02mQpvK4v1N7MsvUIpQDM8g6zqqq8bRe9uCdTdw17
             exp - iat <= 600,
             "exp - iat ({}) should stay within GitHub's 10-minute cap",
             exp - iat
+        );
+    }
+
+    /// `plain_github_token` with these variables set and `gh` logged in.
+    fn token_with(vars: &[(&str, &str)]) -> Option<String> {
+        plain_github_token(
+            |name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| (*value).to_string())
+            },
+            || Some("gh-login".to_string()),
+        )
+    }
+
+    #[test]
+    fn gh_login_is_used_only_when_no_token_is_set() {
+        assert_eq!(token_with(&[]).as_deref(), Some("gh-login"));
+        assert_eq!(
+            token_with(&[("GITHUB_TOKEN", "a"), ("GH_TOKEN", "b")]).as_deref(),
+            Some("a")
+        );
+        assert_eq!(token_with(&[("GH_TOKEN", "b")]).as_deref(), Some("b"));
+        // What `export GITHUB_TOKEN=$(gh auth token)` leaves when gh fails.
+        assert_eq!(
+            token_with(&[("GITHUB_TOKEN", ""), ("GH_TOKEN", "b")]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            token_with(&[("GITHUB_TOKEN", " ")]).as_deref(),
+            Some("gh-login")
+        );
+    }
+
+    #[test]
+    fn gh_login_is_never_used_in_ci() {
+        assert_eq!(token_with(&[("CI", "true")]), None);
+        assert_eq!(token_with(&[("GITHUB_ACTIONS", "true")]), None);
+    }
+
+    #[test]
+    fn token_command_output_is_trimmed_and_failures_are_no_token() {
+        let run = |script: &str| {
+            token_from_command(std::process::Command::new("sh").args(["-c", script]))
+        };
+        assert_eq!(run("echo tok").as_deref(), Some("tok"));
+        assert_eq!(run("echo"), None);
+        assert_eq!(run("echo tok; exit 1"), None);
+        assert_eq!(
+            token_from_command(&mut std::process::Command::new("paws-no-such-program")),
+            None
         );
     }
 
